@@ -95,12 +95,12 @@ impl TileDecoder {
                 quad[12..16].copy_from_slice(&target_px);
                 for y in 0..height {
                     let row = &mut dst.data[y * dst.stride..y * dst.stride + row_bytes];
-                    let mut chunks16 = row.chunks_exact_mut(16);
-                    for c in &mut chunks16 {
-                        c.copy_from_slice(&quad);
+                    let (chunks16, rem16) = row.as_chunks_mut::<16>();
+                    for c in chunks16 {
+                        *c = quad;
                     }
-                    for px_chunk in chunks16.into_remainder().chunks_exact_mut(4) {
-                        px_chunk.copy_from_slice(&target_px);
+                    for px_chunk in rem16.as_chunks_mut::<4>().0 {
+                        *px_chunk = target_px;
                     }
                 }
                 return Ok(DecodedTileInfo {
@@ -121,7 +121,7 @@ impl TileDecoder {
 
                 let full_bytes = count >> 3;
                 let dst_full = &mut self.pixels[..full_bytes * 8];
-                for (&b, out8) in stream[..full_bytes].iter().zip(dst_full.chunks_exact_mut(8)) {
+                for (&b, out8) in stream[..full_bytes].iter().zip(dst_full.as_chunks_mut::<8>().0) {
                     out8[0] = lut[(b & 1) as usize];
                     out8[1] = lut[((b >> 1) & 1) as usize];
                     out8[2] = lut[((b >> 2) & 1) as usize];
@@ -149,7 +149,7 @@ impl TileDecoder {
                 if pal_len == 4 {
                     let full_bytes = count >> 2;
                     let dst_full = &mut self.pixels[..full_bytes * 4];
-                    for (&b, out4) in stream[..full_bytes].iter().zip(dst_full.chunks_exact_mut(4)) {
+                    for (&b, out4) in stream[..full_bytes].iter().zip(dst_full.as_chunks_mut::<4>().0) {
                         out4[0] = lut[(b & 0x03) as usize];
                         out4[1] = lut[((b >> 2) & 0x03) as usize];
                         out4[2] = lut[((b >> 4) & 0x03) as usize];
@@ -182,7 +182,7 @@ impl TileDecoder {
                 if pal_len == 16 {
                     let pairs = count >> 1;
                     let dst_full = &mut self.pixels[..pairs * 2];
-                    for (&b, out2) in stream[..pairs].iter().zip(dst_full.chunks_exact_mut(2)) {
+                    for (&b, out2) in stream[..pairs].iter().zip(dst_full.as_chunks_mut::<2>().0) {
                         out2[0] = lut[(b & 0x0F) as usize];
                         out2[1] = lut[(b >> 4) as usize];
                     }
@@ -436,8 +436,8 @@ pub(crate) fn blit_to_target_scalar(
         PixelFormat::Rgba8 => {
             for y in 0..height {
                 let dst_row = &mut dst.data[y * dst.stride..y * dst.stride + row_bytes];
-                for chunk in dst_row.chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&unpack_rgba(pixels[src_idx]));
+                for chunk in dst_row.as_chunks_mut::<4>().0 {
+                    *chunk = unpack_rgba(pixels[src_idx]);
                     src_idx += 1;
                 }
             }
@@ -445,30 +445,30 @@ pub(crate) fn blit_to_target_scalar(
         PixelFormat::Rgbx8 => {
             for y in 0..height {
                 let dst_row = &mut dst.data[y * dst.stride..y * dst.stride + row_bytes];
-                for chunk in dst_row.chunks_exact_mut(4) {
+                for chunk in dst_row.as_chunks_mut::<4>().0 {
                     let [r, g, b, _] = unpack_rgba(pixels[src_idx]);
                     src_idx += 1;
-                    chunk.copy_from_slice(&[r, g, b, 0xFF]);
+                    *chunk = [r, g, b, 0xFF];
                 }
             }
         }
         PixelFormat::Bgra8 => {
             for y in 0..height {
                 let dst_row = &mut dst.data[y * dst.stride..y * dst.stride + row_bytes];
-                for chunk in dst_row.chunks_exact_mut(4) {
+                for chunk in dst_row.as_chunks_mut::<4>().0 {
                     let [r, g, b, a] = unpack_rgba(pixels[src_idx]);
                     src_idx += 1;
-                    chunk.copy_from_slice(&[b, g, r, a]);
+                    *chunk = [b, g, r, a];
                 }
             }
         }
         PixelFormat::Bgrx8 => {
             for y in 0..height {
                 let dst_row = &mut dst.data[y * dst.stride..y * dst.stride + row_bytes];
-                for chunk in dst_row.chunks_exact_mut(4) {
+                for chunk in dst_row.as_chunks_mut::<4>().0 {
                     let [r, g, b, _] = unpack_rgba(pixels[src_idx]);
                     src_idx += 1;
-                    chunk.copy_from_slice(&[b, g, r, 0xFF]);
+                    *chunk = [b, g, r, 0xFF];
                 }
             }
         }

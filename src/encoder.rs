@@ -205,8 +205,8 @@ impl TileEncoder {
         let packed_len = match mode {
             TileMode::BiLevel => {
                 let mut wp = 0usize;
-                let mut chunks = self.indices[..count].chunks_exact(8);
-                for c in &mut chunks {
+                let (chunks, rem) = self.indices[..count].as_chunks::<8>();
+                for c in chunks {
                     self.work_buf[wp] = (c[0] & 1)
                         | ((c[1] & 1) << 1)
                         | ((c[2] & 1) << 2)
@@ -217,7 +217,6 @@ impl TileEncoder {
                         | ((c[7] & 1) << 7);
                     wp += 1;
                 }
-                let rem = chunks.remainder();
                 if !rem.is_empty() {
                     let mut byte = 0u8;
                     for (bit, &idx) in rem.iter().enumerate() {
@@ -230,15 +229,14 @@ impl TileEncoder {
             }
             TileMode::Palette4 => {
                 let mut wp = 0usize;
-                let mut chunks = self.indices[..count].chunks_exact(4);
-                for c in &mut chunks {
+                let (chunks, rem) = self.indices[..count].as_chunks::<4>();
+                for c in chunks {
                     self.work_buf[wp] = (c[0] & 0x03)
                         | ((c[1] & 0x03) << 2)
                         | ((c[2] & 0x03) << 4)
                         | ((c[3] & 0x03) << 6);
                     wp += 1;
                 }
-                let rem = chunks.remainder();
                 if !rem.is_empty() {
                     let mut byte = 0u8;
                     for (i, &idx) in rem.iter().enumerate() {
@@ -251,12 +249,11 @@ impl TileEncoder {
             }
             TileMode::Palette16 => {
                 let mut wp = 0usize;
-                let mut chunks = self.indices[..count].chunks_exact(2);
-                for c in &mut chunks {
+                let (chunks, rem) = self.indices[..count].as_chunks::<2>();
+                for c in chunks {
                     self.work_buf[wp] = (c[0] & 0x0F) | ((c[1] & 0x0F) << 4);
                     wp += 1;
                 }
-                let rem = chunks.remainder();
                 if !rem.is_empty() {
                     self.work_buf[wp] = rem[0] & 0x0F;
                     wp += 1;
@@ -451,7 +448,7 @@ pub(crate) fn normalize_and_probe_scalar(tile: &TileView<'_>, dst: &mut [u32]) -
 
     for y in 0..tile.height {
         let row = &tile.data[y * tile.stride..y * tile.stride + tile.width * 4];
-        for chunk in row.chunks_exact(4) {
+        for chunk in row.as_chunks::<4>().0 {
             let (r, g, b, a) = match tile.format {
                 PixelFormat::Rgba8 => (chunk[0], chunk[1], chunk[2], chunk[3]),
                 PixelFormat::Bgra8 => (chunk[2], chunk[1], chunk[0], chunk[3]),

@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn test_solid_opaque_64x64() {
         let mut src = vec![0u8; 64 * 64 * 4];
-        for px in src.chunks_exact_mut(4) {
+        for px in src.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[30, 30, 30, 255]);
         }
         let view = TileView {
@@ -188,13 +188,13 @@ mod tests {
             .unwrap();
         assert_eq!(info.mode, TileMode::Solid);
         assert!(!info.has_alpha);
-        assert!(dst.chunks_exact(4).all(|c| c == [30, 30, 30, 255]));
+        assert!(dst.as_chunks::<4>().0.iter().all(|c| *c == [30, 30, 30, 255]));
     }
 
     #[test]
     fn test_win7_gdi_bgrx_zero_alpha() {
         let mut src = vec![0u8; 64 * 64 * 4];
-        for (i, px) in src.chunks_exact_mut(4).enumerate() {
+        for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             if i % 3 == 0 {
                 px.copy_from_slice(&[10, 20, 30, 0]);
             } else {
@@ -226,11 +226,11 @@ mod tests {
             .unwrap();
         assert_eq!(info.mode, TileMode::BiLevel);
         assert!(!info.has_alpha);
-        for (i, c) in dst.chunks_exact(4).enumerate() {
+        for (i, c) in dst.as_chunks::<4>().0.iter().enumerate() {
             if i % 3 == 0 {
-                assert_eq!(c, [30, 20, 10, 255]);
+                assert_eq!(*c, [30, 20, 10, 255]);
             } else {
-                assert_eq!(c, [220, 210, 200, 255]);
+                assert_eq!(*c, [220, 210, 200, 255]);
             }
         }
     }
@@ -287,7 +287,7 @@ mod tests {
             (120, TileMode::Palette256),
         ] {
             let mut src = vec![0u8; 64 * 64 * 4];
-            for (i, px) in src.chunks_exact_mut(4).enumerate() {
+            for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let c = (i % colors) as u8;
                 px.copy_from_slice(&[c, c.wrapping_mul(2), c.wrapping_mul(3), 255]);
             }
@@ -321,7 +321,7 @@ mod tests {
     #[test]
     fn test_qoi_initial_black_run() {
         let mut src = vec![0u8; 64 * 64 * 4];
-        for (i, px) in src.chunks_exact_mut(4).enumerate() {
+        for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             if i < 5 {
                 px.copy_from_slice(&[0, 0, 0, 255]);
             } else {
@@ -646,7 +646,7 @@ mod tests {
 
         // Seed valid packets across several modes for mutation fuzzing.
         let mut px = vec![0u8; 64 * 64 * 4];
-        for p in px.chunks_exact_mut(4) {
+        for p in px.as_chunks_mut::<4>().0 {
             p.copy_from_slice(&[10, 20, 30, 255]);
         }
         let mut buf = Vec::new();
@@ -678,7 +678,7 @@ mod tests {
         .unwrap();
         seed_tiles.push(buf.clone());
 
-        for (i, p) in px.chunks_exact_mut(4).enumerate() {
+        for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let v = (i % 600) as u8;
             p.copy_from_slice(&[v, v.wrapping_mul(3), v.wrapping_mul(7), 255]);
         }

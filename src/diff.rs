@@ -244,13 +244,9 @@ pub fn has_tile_changed(prev: &TileView<'_>, curr: &TileView<'_>, mode: SampleMo
                 }
             }
             let last_y = curr.height - 1;
-            if last_y != 0
+            last_y != 0
                 && (last_y < start_y || !(last_y - start_y).is_multiple_of(4))
                 && rows_differ(prev, curr, last_y, row_bytes)
-            {
-                return true;
-            }
-            false
         }
     }
 }

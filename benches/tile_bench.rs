@@ -11,7 +11,7 @@ const RAW_BYTES: usize = DIM * DIM * 4;
 
 fn make_solid() -> Vec<u8> {
     let mut buf = vec![0u8; RAW_BYTES];
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[30, 30, 30, 255]);
     }
     buf
