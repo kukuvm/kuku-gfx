@@ -307,9 +307,28 @@ impl TileEncoder {
         if best_qoi_wire_len >= raw_byte_len {
             out.reserve(3 + raw_byte_len);
             Self::push_header(out, TileMode::Raw, has_alpha, false, w, h);
-            for &px in &self.norm_pixels[..count] {
-                let rgba = unpack_rgba(px);
-                out.extend_from_slice(&rgba[..channels]);
+            let start = out.len();
+            out.resize(start + raw_byte_len, 0);
+            let dst = &mut out[start..start + raw_byte_len];
+            if channels == 4 {
+                for (chunk, &px) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&self.norm_pixels[..count])
+                {
+                    *chunk = unpack_rgba(px);
+                }
+            } else {
+                for (chunk, &px) in dst
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(&self.norm_pixels[..count])
+                {
+                    let [r, g, b, _] = unpack_rgba(px);
+                    *chunk = [r, g, b];
+                }
             }
             return;
         }

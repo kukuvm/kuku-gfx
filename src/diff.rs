@@ -232,7 +232,25 @@ pub fn has_tile_changed(prev: &TileView<'_>, curr: &TileView<'_>, mode: SampleMo
     }
 
     match mode {
-        SampleMode::Exact => (0..curr.height).any(|y| rows_differ(prev, curr, y, row_bytes)),
+        SampleMode::Exact => {
+            if prev.stride == row_bytes && curr.stride == row_bytes {
+                let total = row_bytes * curr.height;
+                return prev.data[..total] != curr.data[..total];
+            }
+            if curr.height >= 4 {
+                let mid = curr.height >> 1;
+                let last = curr.height - 1;
+                if rows_differ(prev, curr, 0, row_bytes)
+                    || rows_differ(prev, curr, mid, row_bytes)
+                    || rows_differ(prev, curr, last, row_bytes)
+                {
+                    return true;
+                }
+                return (1..mid).any(|y| rows_differ(prev, curr, y, row_bytes))
+                    || ((mid + 1)..last).any(|y| rows_differ(prev, curr, y, row_bytes));
+            }
+            (0..curr.height).any(|y| rows_differ(prev, curr, y, row_bytes))
+        }
         SampleMode::RotatingQuarter { phase } => {
             let start_y = (phase & 3) as usize;
             if start_y != 0 && rows_differ(prev, curr, 0, row_bytes) {
