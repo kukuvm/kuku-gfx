@@ -1,0 +1,1012 @@
+#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+
+extern crate alloc;
+
+pub mod decoder;
+pub mod diff;
+pub mod encoder;
+#[cfg(feature = "simd")]
+mod simd;
+#[cfg(feature = "wasm")]
+pub mod wasm;
+
+use core::fmt;
+
+pub use decoder::TileDecoder;
+pub use diff::{SampleMode, ScrollMoveMatch, detect_vertical_scroll, has_tile_changed};
+pub use encoder::TileEncoder;
+
+pub const DEFAULT_TILE_DIM: usize = 64;
+pub const MAX_TILE_DIM: usize = 128;
+pub const MAX_TILE_PIXELS: usize = MAX_TILE_DIM * MAX_TILE_DIM;
+
+pub(crate) const VERSION_V1: u8 = 0b00 << 6;
+pub(crate) const FLAG_HAS_ALPHA: u8 = 1 << 2;
+pub(crate) const FLAG_COMPRESSED: u8 = 1 << 1;
+pub(crate) const FLAG_IS_64X64: u8 = 1 << 0;
+
+/// Cross-platform pixel memory layout absorbing GDI / X11 alpha=0 traps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// `[R, G, B, A]` (WebGL2 / Canvas / Android ImageReader)
+    Rgba8,
+    /// `[B, G, R, A]` (Windows DXGI / macOS ScreenCaptureKit)
+    Bgra8,
+    /// `[R, G, B, X]` (ignores 4th byte, forced opaque `Alpha = 255`)
+    Rgbx8,
+    /// `[B, G, R, X]` (Windows GDI BitBlt / Linux X11 XShm)
+    Bgrx8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TileMode {
+    Solid = 0,
+    BiLevel = 1,
+    Palette4 = 2,
+    Palette16 = 3,
+    Palette256 = 4,
+    QoiLz4 = 5,
+    Raw = 6,
+}
+
+impl TileMode {
+    #[inline]
+    pub(crate) fn from_u8(val: u8) -> Result<Self, DecodeError> {
+        match val {
+            0 => Ok(Self::Solid),
+            1 => Ok(Self::BiLevel),
+            2 => Ok(Self::Palette4),
+            3 => Ok(Self::Palette16),
+            4 => Ok(Self::Palette256),
+            5 => Ok(Self::QoiLz4),
+            6 => Ok(Self::Raw),
+            other => Err(DecodeError::InvalidMode(other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TileView<'a> {
+    pub data: &'a [u8],
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub format: PixelFormat,
+}
+
+#[derive(Debug)]
+pub struct TileMut<'a> {
+    pub data: &'a mut [u8],
+    pub stride: usize,
+    pub format: PixelFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedTileInfo {
+    pub width: usize,
+    pub height: usize,
+    pub mode: TileMode,
+    pub has_alpha: bool,
+    pub compressed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    InvalidDimensions { width: usize, height: usize },
+    SourceBufferTooSmall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodeError {
+    UnexpectedEof,
+    UnsupportedVersion(u8),
+    InvalidMode(u8),
+    InvalidDimensions { width: usize, height: usize },
+    InvalidPaletteCount,
+    InvalidPaletteIndex,
+    PayloadTooLarge,
+    Lz4DecompressFailed,
+    CorruptQoiStream,
+    TargetBufferTooSmall,
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for DecodeError {}
+
+#[inline(always)]
+pub(crate) const fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    u32::from_le_bytes([r, g, b, a])
+}
+
+#[inline(always)]
+pub(crate) const fn unpack_rgba(px: u32) -> [u8; 4] {
+    px.to_le_bytes()
+}
+
+#[inline(always)]
+pub(crate) const fn qoi_hash(r: u8, g: u8, b: u8, a: u8) -> usize {
+    ((r as usize)
+        .wrapping_mul(3)
+        .wrapping_add((g as usize).wrapping_mul(5))
+        .wrapping_add((b as usize).wrapping_mul(7))
+        .wrapping_add((a as usize).wrapping_mul(11)))
+        & 63
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn test_solid_opaque_64x64() {
+        let mut src = vec![0u8; 64 * 64 * 4];
+        for px in src.chunks_exact_mut(4) {
+            px.copy_from_slice(&[30, 30, 30, 255]);
+        }
+        let view = TileView {
+            data: &src,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            format: PixelFormat::Bgra8,
+        };
+        let mut enc = TileEncoder::new();
+        let mut out = Vec::new();
+        enc.encode(&view, &mut out).unwrap();
+        assert_eq!(out.len(), 4);
+
+        let mut dst = vec![0u8; 64 * 64 * 4];
+        let mut dec = TileDecoder::new();
+        let info = dec
+            .decode(
+                &out,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 64 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap();
+        assert_eq!(info.mode, TileMode::Solid);
+        assert!(!info.has_alpha);
+        assert!(dst.chunks_exact(4).all(|c| c == [30, 30, 30, 255]));
+    }
+
+    #[test]
+    fn test_win7_gdi_bgrx_zero_alpha() {
+        let mut src = vec![0u8; 64 * 64 * 4];
+        for (i, px) in src.chunks_exact_mut(4).enumerate() {
+            if i % 3 == 0 {
+                px.copy_from_slice(&[10, 20, 30, 0]);
+            } else {
+                px.copy_from_slice(&[200, 210, 220, 0]);
+            }
+        }
+        let view = TileView {
+            data: &src,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            format: PixelFormat::Bgrx8,
+        };
+        let mut enc = TileEncoder::new();
+        let mut out = Vec::new();
+        enc.encode(&view, &mut out).unwrap();
+
+        let mut dst = vec![0u8; 64 * 64 * 4];
+        let mut dec = TileDecoder::new();
+        let info = dec
+            .decode(
+                &out,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 64 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap();
+        assert_eq!(info.mode, TileMode::BiLevel);
+        assert!(!info.has_alpha);
+        for (i, c) in dst.chunks_exact(4).enumerate() {
+            if i % 3 == 0 {
+                assert_eq!(c, [30, 20, 10, 255]);
+            } else {
+                assert_eq!(c, [220, 210, 200, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_edge_tile_64x56_1080p() {
+        let full_stride = 1920 * 4;
+        let mut canvas = vec![0u8; full_stride * 56];
+        for y in 0..56 {
+            for x in 0..64 {
+                let off = y * full_stride + x * 4;
+                canvas[off] = (x as u8).wrapping_mul(3);
+                canvas[off + 1] = (y as u8).wrapping_mul(4);
+                canvas[off + 2] = 0xAA;
+                canvas[off + 3] = 0xFF;
+            }
+        }
+        let view = TileView {
+            data: &canvas,
+            width: 64,
+            height: 56,
+            stride: full_stride,
+            format: PixelFormat::Rgba8,
+        };
+        let mut enc = TileEncoder::new();
+        let mut out = Vec::new();
+        enc.encode(&view, &mut out).unwrap();
+        assert_eq!(out[0] & FLAG_IS_64X64, 0);
+
+        let mut dst = vec![0u8; full_stride * 56];
+        let mut dec = TileDecoder::new();
+        let info = dec
+            .decode(
+                &out,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: full_stride,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap();
+        assert_eq!((info.width, info.height), (64, 56));
+        for y in 0..56 {
+            let off = y * full_stride;
+            assert_eq!(&dst[off..off + 64 * 4], &canvas[off..off + 64 * 4]);
+        }
+    }
+
+    #[test]
+    fn test_palette_tiers_4_16_256() {
+        for (colors, expect_mode) in [
+            (4usize, TileMode::Palette4),
+            (15, TileMode::Palette16),
+            (120, TileMode::Palette256),
+        ] {
+            let mut src = vec![0u8; 64 * 64 * 4];
+            for (i, px) in src.chunks_exact_mut(4).enumerate() {
+                let c = (i % colors) as u8;
+                px.copy_from_slice(&[c, c.wrapping_mul(2), c.wrapping_mul(3), 255]);
+            }
+            let view = TileView {
+                data: &src,
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: PixelFormat::Rgba8,
+            };
+            let mut enc = TileEncoder::new();
+            let mut out = Vec::new();
+            enc.encode(&view, &mut out).unwrap();
+            let mut dst = vec![0u8; 64 * 64 * 4];
+            let mut dec = TileDecoder::new();
+            let info = dec
+                .decode(
+                    &out,
+                    &mut TileMut {
+                        data: &mut dst,
+                        stride: 64 * 4,
+                        format: PixelFormat::Rgba8,
+                    },
+                )
+                .unwrap();
+            assert_eq!(info.mode, expect_mode);
+            assert_eq!(dst, src);
+        }
+    }
+
+    #[test]
+    fn test_qoi_initial_black_run() {
+        let mut src = vec![0u8; 64 * 64 * 4];
+        for (i, px) in src.chunks_exact_mut(4).enumerate() {
+            if i < 5 {
+                px.copy_from_slice(&[0, 0, 0, 255]);
+            } else {
+                let v = (i % 600) as u16;
+                px.copy_from_slice(&[
+                    (v & 0xFF) as u8,
+                    ((v >> 1) & 0xFF) as u8,
+                    ((v * 3) & 0xFF) as u8,
+                    255,
+                ]);
+            }
+        }
+        let view = TileView {
+            data: &src,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            format: PixelFormat::Rgba8,
+        };
+        let mut enc = TileEncoder::new();
+        let mut out = Vec::new();
+        enc.encode(&view, &mut out).unwrap();
+        let mut dst = vec![0u8; 64 * 64 * 4];
+        let mut dec = TileDecoder::new();
+        let info = dec
+            .decode(
+                &out,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 64 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap();
+        assert_eq!(info.mode, TileMode::QoiLz4);
+        assert_eq!(dst, src);
+    }
+
+    #[test]
+    fn test_qoi_opaque_rejects_uninit_index() {
+        let header = ((TileMode::QoiLz4 as u8) << 3) | FLAG_IS_64X64;
+        let payload = [header, 0x00];
+        let mut dst = vec![0u8; 64 * 64 * 4];
+        let mut dec = TileDecoder::new();
+        let err = dec
+            .decode(
+                &payload,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 64 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, DecodeError::CorruptQoiStream);
+    }
+
+    #[test]
+    fn test_high_entropy_raw_fallback() {
+        let mut src = vec![0u8; 64 * 64 * 4];
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        for b in &mut src {
+            *b = (xorshift64(&mut state) & 0xFF) as u8;
+        }
+        let view = TileView {
+            data: &src,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            format: PixelFormat::Rgba8,
+        };
+        let mut enc = TileEncoder::new();
+        let mut out = Vec::new();
+        enc.encode(&view, &mut out).unwrap();
+        assert_eq!(out.len(), 1 + 64 * 64 * 4);
+        let mut dst = vec![0u8; 64 * 64 * 4];
+        let mut dec = TileDecoder::new();
+        let info = dec
+            .decode(
+                &out,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 64 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap();
+        assert_eq!(info.mode, TileMode::Raw);
+        assert_eq!(dst, src);
+    }
+
+    #[test]
+    fn test_diff_rotating_quarter_boundaries() {
+        let a = vec![0u8; 64 * 64 * 4];
+        let mut b_top = a.clone();
+        b_top[0] = 1;
+        let mut b_bot = a.clone();
+        b_bot[63 * 64 * 4] = 1;
+        let va = TileView {
+            data: &a,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            format: PixelFormat::Rgba8,
+        };
+        let vt = TileView {
+            data: &b_top,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            format: PixelFormat::Rgba8,
+        };
+        let vb = TileView {
+            data: &b_bot,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            format: PixelFormat::Rgba8,
+        };
+        for phase in 0..4 {
+            assert!(has_tile_changed(
+                &va,
+                &vt,
+                SampleMode::RotatingQuarter { phase }
+            ));
+            assert!(has_tile_changed(
+                &va,
+                &vb,
+                SampleMode::RotatingQuarter { phase }
+            ));
+        }
+        let mut b_mid = a.clone();
+        b_mid[10 * 64 * 4] = 1;
+        let vm = TileView {
+            data: &b_mid,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            format: PixelFormat::Rgba8,
+        };
+        assert!((0..4).any(|phase| has_tile_changed(
+            &va,
+            &vm,
+            SampleMode::RotatingQuarter { phase }
+        )));
+        assert!(has_tile_changed(&va, &vm, SampleMode::Exact));
+    }
+
+    #[test]
+    fn test_lz4_compression_activates_on_patterned_tiles() {
+        let mut enc = TileEncoder::new();
+        let mut dec = TileDecoder::new();
+        let mut out = Vec::new();
+        let mut dst = vec![0u8; 64 * 64 * 4];
+
+        // 1. 24-color IDE code-like tile (Palette256 + LZ4)
+        let mut ide = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let off = (y * 64 + x) * 4;
+                let color_idx = if y % 8 == 2 && x < 48 {
+                    ((x / 2) % 24) as u8
+                } else {
+                    0
+                };
+                ide[off] = 30 + color_idx * 5;
+                ide[off + 1] = 30 + color_idx * 7;
+                ide[off + 2] = 34 + color_idx * 3;
+                ide[off + 3] = 255;
+            }
+        }
+        enc.encode(
+            &TileView {
+                data: &ide,
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: PixelFormat::Rgba8,
+            },
+            &mut out,
+        )
+        .unwrap();
+        let info_ide = dec
+            .decode(
+                &out,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 64 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap();
+        assert_eq!(info_ide.mode, TileMode::Palette256);
+        assert!(info_ide.compressed);
+        assert!(out.len() < 4096 / 2, "expected <50% ratio, got {}", out.len());
+        assert_eq!(dst, ide);
+
+        // 2. >256-color repeated gradient band tile (QoiLz4 + LZ4)
+        out.clear();
+        let mut grad = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            let band = (y % 4) as u8;
+            for x in 0..64 {
+                let off = (y * 64 + x) * 4;
+                grad[off] = (x * 4) as u8;
+                grad[off + 1] = (band * 60).wrapping_add(x as u8);
+                grad[off + 2] = (255 - x * 3) as u8;
+                grad[off + 3] = 255;
+            }
+        }
+        let mut extra_state: u64 = 1;
+        // Inject unique low-variance pixels across first 2 rows to exceed 256 unique colors
+        for x in 0..64 {
+            for y in 0..2 {
+                let off = (y * 64 + x) * 4;
+                grad[off] = (x * 4) as u8;
+                grad[off + 1] = (y * 120 + (x % 3) * 17) as u8;
+                grad[off + 2] = (xorshift64(&mut extra_state) & 0xFF) as u8;
+            }
+        }
+        enc.encode(
+            &TileView {
+                data: &grad,
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: PixelFormat::Rgba8,
+            },
+            &mut out,
+        )
+        .unwrap();
+        let info_grad = dec
+            .decode(
+                &out,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 64 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap();
+        assert_eq!(info_grad.mode, TileMode::QoiLz4);
+        assert!(info_grad.compressed);
+        assert!(
+            out.len() < (64 * 64 * 3) / 2,
+            "expected <50% ratio, got {}",
+            out.len()
+        );
+        assert_eq!(dst, grad);
+    }
+
+    #[cfg(feature = "simd")]
+    #[test]
+    fn test_simd_matches_scalar_across_formats_and_odd_widths() {
+        let formats = [
+            PixelFormat::Rgba8,
+            PixelFormat::Bgra8,
+            PixelFormat::Rgbx8,
+            PixelFormat::Bgrx8,
+        ];
+        let widths = [1usize, 2, 3, 4, 5, 17, 63, 64, 127, 128];
+        let mut scalar_buf = vec![0u32; MAX_TILE_PIXELS];
+        let mut simd_buf = vec![0u32; MAX_TILE_PIXELS];
+
+        for &format in &formats {
+            for &w in &widths {
+                let h = 5usize;
+                let stride = w * 4 + 8;
+                let mut data = vec![0x5Au8; stride * h];
+                // Case 1: solid opaque
+                for y in 0..h {
+                    for x in 0..w {
+                        let off = y * stride + x * 4;
+                        data[off] = 12;
+                        data[off + 1] = 34;
+                        data[off + 2] = 56;
+                        data[off + 3] = if matches!(format, PixelFormat::Rgbx8 | PixelFormat::Bgrx8)
+                        {
+                            0x00
+                        } else {
+                            0xFF
+                        };
+                    }
+                }
+                let view = TileView {
+                    data: &data,
+                    width: w,
+                    height: h,
+                    stride,
+                    format,
+                };
+                let count = w * h;
+                let sr = encoder::normalize_and_probe_scalar(&view, &mut scalar_buf[..count]);
+                let vr = crate::simd::normalize_and_probe(&view, &mut simd_buf[..count]);
+                assert_eq!(sr, vr, "solid mismatch for {format:?} w={w}");
+                assert_eq!(&scalar_buf[..count], &simd_buf[..count]);
+
+                // Case 2: translucent tail pixel on last row
+                let last_off = (h - 1) * stride + (w - 1) * 4;
+                data[last_off] = 99;
+                data[last_off + 3] = 0xFE;
+                let view2 = TileView {
+                    data: &data,
+                    width: w,
+                    height: h,
+                    stride,
+                    format,
+                };
+                let sr2 = encoder::normalize_and_probe_scalar(&view2, &mut scalar_buf[..count]);
+                let vr2 = crate::simd::normalize_and_probe(&view2, &mut simd_buf[..count]);
+                assert_eq!(sr2, vr2, "tail mismatch for {format:?} w={w}");
+                assert_eq!(&scalar_buf[..count], &simd_buf[..count]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_untrusted_malformed_bitstreams_1m_zero_panic() {
+        let mut enc = TileEncoder::new();
+        let mut dec = TileDecoder::new();
+        let mut seed_tiles: Vec<Vec<u8>> = Vec::new();
+
+        // Seed valid packets across several modes for mutation fuzzing.
+        let mut px = vec![0u8; 64 * 64 * 4];
+        for p in px.chunks_exact_mut(4) {
+            p.copy_from_slice(&[10, 20, 30, 255]);
+        }
+        let mut buf = Vec::new();
+        enc.encode(
+            &TileView {
+                data: &px,
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: PixelFormat::Rgba8,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        seed_tiles.push(buf.clone());
+
+        px[0] = 200;
+        buf.clear();
+        enc.encode(
+            &TileView {
+                data: &px,
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: PixelFormat::Rgba8,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        seed_tiles.push(buf.clone());
+
+        for (i, p) in px.chunks_exact_mut(4).enumerate() {
+            let v = (i % 600) as u8;
+            p.copy_from_slice(&[v, v.wrapping_mul(3), v.wrapping_mul(7), 255]);
+        }
+        buf.clear();
+        enc.encode(
+            &TileView {
+                data: &px,
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: PixelFormat::Rgba8,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        seed_tiles.push(buf);
+
+        let mut state: u64 = 0xCAFE_BABE_DEAD_BEEF;
+        let mut payload = Vec::with_capacity(512);
+        let mut dst = vec![0u8; MAX_TILE_PIXELS * 4];
+
+        for iter in 0..1_000_000usize {
+            payload.clear();
+            if iter % 2 == 0 {
+                let len = (xorshift64(&mut state) as usize) % 513;
+                payload.resize(len, 0);
+                for b in &mut payload {
+                    *b = (xorshift64(&mut state) & 0xFF) as u8;
+                }
+            } else {
+                let base = &seed_tiles[iter % seed_tiles.len()];
+                payload.extend_from_slice(base);
+                let mutations = 1 + ((xorshift64(&mut state) as usize) % 4);
+                for _ in 0..mutations {
+                    if !payload.is_empty() {
+                        let idx = (xorshift64(&mut state) as usize) % payload.len();
+                        payload[idx] ^= (xorshift64(&mut state) & 0xFF) as u8;
+                    }
+                }
+                if (xorshift64(&mut state) & 7) == 0 && payload.len() > 1 {
+                    let trunc = (xorshift64(&mut state) as usize) % payload.len();
+                    payload.truncate(trunc);
+                }
+            }
+            let mode_nibble = (iter & 7) as u8;
+            if !payload.is_empty() && iter % 4 == 0 {
+                payload[0] = (payload[0] & 0b1100_0111) | (mode_nibble << 3);
+            }
+            let dst_len = if iter % 10 == 0 {
+                (xorshift64(&mut state) as usize) % 1024
+            } else {
+                dst.len()
+            };
+            let stride = if iter % 11 == 0 {
+                (xorshift64(&mut state) as usize) % 600
+            } else {
+                128 * 4
+            };
+            let _ = dec.decode(
+                &payload,
+                &mut TileMut {
+                    data: &mut dst[..dst_len],
+                    stride,
+                    format: PixelFormat::Rgba8,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn test_detect_vertical_scroll_up_down_and_solid_reject() {
+        let w = 256usize;
+        let h = 256usize;
+        let stride = w * 4;
+        let mut prev = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                prev[off] = ((y * 11 + x * 3) & 0xFF) as u8;
+                prev[off + 1] = ((y * 23 + x) & 0xFF) as u8;
+                prev[off + 2] = ((y * 37) & 0xFF) as u8;
+                prev[off + 3] = 255;
+            }
+        }
+        let pv = TileView {
+            data: &prev,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+
+        // Upward scroll (content moves up by 24px -> dy = -24)
+        let mut up = vec![0u8; stride * h];
+        up[..(h - 24) * stride].copy_from_slice(&prev[24 * stride..]);
+        let uv = TileView {
+            data: &up,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let m_up = detect_vertical_scroll(&pv, &uv, 64).expect("expected upward scroll match");
+        assert_eq!(m_up.dy, -24);
+
+        // Downward scroll (content moves down by 32px -> dy = +32)
+        let mut down = vec![0u8; stride * h];
+        down[32 * stride..].copy_from_slice(&prev[..(h - 32) * stride]);
+        let dv = TileView {
+            data: &down,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let m_dn = detect_vertical_scroll(&pv, &dv, 64).expect("expected downward scroll match");
+        assert_eq!(m_dn.dy, 32);
+
+        // Solid uniform frame must be rejected (returns None)
+        let solid = vec![42u8; stride * h];
+        let sv = TileView {
+            data: &solid,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        assert!(detect_vertical_scroll(&sv, &sv, 64).is_none());
+    }
+
+    #[test]
+    fn test_all_modes_all_formats_and_odd_edge_dimensions() {
+        let mut enc = TileEncoder::new();
+        let mut dec = TileDecoder::new();
+        let formats = [
+            PixelFormat::Rgba8,
+            PixelFormat::Rgbx8,
+            PixelFormat::Bgra8,
+            PixelFormat::Bgrx8,
+        ];
+        let dims = [(61usize, 53usize), (127usize, 63usize)];
+
+        let expected_rgba = |fmt: PixelFormat, px: [u8; 4]| -> [u8; 4] {
+            match fmt {
+                PixelFormat::Rgba8 => px,
+                PixelFormat::Rgbx8 => [px[0], px[1], px[2], 0xFF],
+                PixelFormat::Bgra8 => [px[2], px[1], px[0], px[3]],
+                PixelFormat::Bgrx8 => [px[2], px[1], px[0], 0xFF],
+            }
+        };
+
+        for &(w, h) in &dims {
+            let stride = w * 4 + 16;
+            let n = w * h;
+            let cases: &[(usize, TileMode)] = &[
+                (1, TileMode::Solid),
+                (2, TileMode::BiLevel),
+                (3, TileMode::Palette4),
+                (4, TileMode::Palette4),
+                (7, TileMode::Palette16),
+                (16, TileMode::Palette16),
+                (120, TileMode::Palette256),
+                (256, TileMode::Palette256),
+                (600, TileMode::QoiLz4),
+            ];
+
+            for &fmt in &formats {
+                for &(colors, expect_mode) in cases {
+                    let mut src = vec![0xA5u8; stride * h];
+                    let mut exp = vec![0x5Au8; stride * h];
+                    for y in 0..h {
+                        for x in 0..w {
+                            let i = y * w + x;
+                            let k = (i % colors) as u32;
+                            let r = ((k * 73 + 17) & 0xFF) as u8;
+                            let g = ((k * 151 + 41 + (k >> 8) * 37) & 0xFF) as u8;
+                            let b = ((k * 211 + 89 + (k >> 8) * 61) & 0xFF) as u8;
+                            let a = if matches!(fmt, PixelFormat::Rgbx8 | PixelFormat::Bgrx8) {
+                                0x00
+                            } else {
+                                0xFF
+                            };
+                            let px = [r, g, b, a];
+                            let off = y * stride + x * 4;
+                            src[off..off + 4].copy_from_slice(&px);
+                            exp[off..off + 4].copy_from_slice(&expected_rgba(fmt, px));
+                        }
+                    }
+                    let mut encoded = Vec::new();
+                    enc.encode(
+                        &TileView {
+                            data: &src,
+                            width: w,
+                            height: h,
+                            stride,
+                            format: fmt,
+                        },
+                        &mut encoded,
+                    )
+                    .unwrap();
+
+                    let mut dst = vec![0x5Au8; stride * h];
+                    let info = dec
+                        .decode(
+                            &encoded,
+                            &mut TileMut {
+                                data: &mut dst,
+                                stride,
+                                format: PixelFormat::Rgba8,
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(info.mode, expect_mode, "colors={colors} {w}x{h} {fmt:?}");
+                    assert_eq!(dst, exp, "roundtrip mismatch colors={colors} {w}x{h} {fmt:?}");
+
+                    // Re-blit back into `fmt` (forcing opaque alpha for x8 formats)
+                    let mut round_fmt = vec![0x11u8; stride * h];
+                    dec.decode(
+                        &encoded,
+                        &mut TileMut {
+                            data: &mut round_fmt,
+                            stride,
+                            format: fmt,
+                        },
+                    )
+                    .unwrap();
+                    for y in 0..h {
+                        for x in 0..w {
+                            let off = y * stride + x * 4;
+                            let [er, eg, eb, ea] =
+                                expected_rgba(fmt, [src[off], src[off + 1], src[off + 2], src[off + 3]]);
+                            let back = match fmt {
+                                PixelFormat::Rgba8 | PixelFormat::Rgbx8 => [er, eg, eb, ea],
+                                PixelFormat::Bgra8 | PixelFormat::Bgrx8 => [eb, eg, er, ea],
+                            };
+                            assert_eq!(
+                                &round_fmt[off..off + 4],
+                                &back,
+                                "target blit mismatch colors={colors} {w}x{h} {fmt:?}"
+                            );
+                        }
+                    }
+                    let _ = n;
+                }
+
+                // High-entropy Raw tile across all formats
+                let mut src = vec![0u8; stride * h];
+                let mut state: u64 = 0xCAFE_BABE_1234_5678 ^ (w as u64);
+                for y in 0..h {
+                    for x in 0..w {
+                        let off = y * stride + x * 4;
+                        let r = (xorshift64(&mut state) & 0xFF) as u8;
+                        let g = (xorshift64(&mut state) & 0xFF) as u8;
+                        let b = (xorshift64(&mut state) & 0xFF) as u8;
+                        let a = if matches!(fmt, PixelFormat::Rgbx8 | PixelFormat::Bgrx8) {
+                            0x00
+                        } else {
+                            0xFF
+                        };
+                        src[off..off + 4].copy_from_slice(&[r, g, b, a]);
+                    }
+                }
+                let mut encoded = Vec::new();
+                enc.encode(
+                    &TileView {
+                        data: &src,
+                        width: w,
+                        height: h,
+                        stride,
+                        format: fmt,
+                    },
+                    &mut encoded,
+                )
+                .unwrap();
+                let mut dst = vec![0u8; stride * h];
+                let info = dec
+                    .decode(
+                        &encoded,
+                        &mut TileMut {
+                            data: &mut dst,
+                            stride,
+                            format: PixelFormat::Rgba8,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(info.mode, TileMode::Raw);
+                for y in 0..h {
+                    for x in 0..w {
+                        let off = y * stride + x * 4;
+                        let px = [src[off], src[off + 1], src[off + 2], src[off + 3]];
+                        assert_eq!(&dst[off..off + 4], &expected_rgba(fmt, px));
+                    }
+                }
+            }
+        }
+
+        // Verify out-of-range palette indices still fail for pal_len == 3 and pal_len == 7
+        let mut p4_bad = vec![(TileMode::Palette4 as u8) << 3 | FLAG_IS_64X64, 2]; // pal_len = 3
+        p4_bad.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        p4_bad.resize(p4_bad.len() + 64 * 64 / 4, 0xFF); // index 3 is invalid!
+        let mut dst = vec![0u8; 64 * 64 * 4];
+        assert_eq!(
+            dec.decode(
+                &p4_bad,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 64 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap_err(),
+            DecodeError::InvalidPaletteIndex
+        );
+
+        let mut p16_bad = vec![(TileMode::Palette16 as u8) << 3 | FLAG_IS_64X64, 6]; // pal_len = 7
+        p16_bad.extend_from_slice(&[0u8; 7 * 3]);
+        p16_bad.resize(p16_bad.len() + 64 * 64 / 2, 0x77); // index 7 is invalid!
+        assert_eq!(
+            dec.decode(
+                &p16_bad,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 64 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap_err(),
+            DecodeError::InvalidPaletteIndex
+        );
+    }
+}

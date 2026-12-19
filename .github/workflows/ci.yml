@@ -1,0 +1,40 @@
+name: CI (Zero-Warning Gate)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  check-and-test:
+    name: Clippy (-D warnings), no_std, WASM & Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (-D warnings), no_std, WASM & Tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features simd -- -D warnings
+          cargo check --no-default-features
+          cargo check --target wasm32-unknown-unknown --no-default-features --features simd,wasm
+          cargo test --locked
+          cargo test --features simd --release --locked
