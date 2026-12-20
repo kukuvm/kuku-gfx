@@ -338,17 +338,53 @@ pub fn detect_vertical_scroll_in_band(
     if abs_dy >= h {
         return None;
     }
-    let copy_h = (h - abs_dy) as u16;
-    let (src_y, dst_y) = if dy > 0 {
-        (0u16, abs_dy as u16)
+    let abs_s = best_shift.unsigned_abs();
+    let (src_px, dst_px, span_px) = if best_shift > 0 {
+        let overlap = n - abs_s;
+        let mut p0 = 0usize;
+        while p0 < overlap && prev_hashes[p0] != curr_hashes[p0 + abs_s] {
+            p0 += 1;
+        }
+        let mut p1 = overlap;
+        while p1 > p0 && prev_hashes[p1 - 1] != curr_hashes[p1 - 1 + abs_s] {
+            p1 -= 1;
+        }
+        if p1 <= p0 {
+            return None;
+        }
+        let s = p0 * y_step;
+        let d = (p0 + abs_s) * y_step;
+        let span = ((p1 - p0) * y_step)
+            .min(h.saturating_sub(d))
+            .min(h.saturating_sub(s));
+        (s, d, span)
     } else {
-        (abs_dy as u16, 0u16)
+        let mut p0 = abs_s;
+        while p0 < n && prev_hashes[p0] != curr_hashes[p0 - abs_s] {
+            p0 += 1;
+        }
+        let mut p1 = n;
+        while p1 > p0 && prev_hashes[p1 - 1] != curr_hashes[p1 - 1 - abs_s] {
+            p1 -= 1;
+        }
+        if p1 <= p0 {
+            return None;
+        }
+        let s = p0 * y_step;
+        let d = (p0 - abs_s) * y_step;
+        let span = ((p1 - p0) * y_step)
+            .min(h.saturating_sub(d))
+            .min(h.saturating_sub(s));
+        (s, d, span)
     };
+    if span_px < MIN_SCROLL_SHIFT_PX * 2 {
+        return None;
+    }
     Some(ScrollMoveMatch {
         dy,
-        src_y,
-        dst_y,
-        height: copy_h,
+        src_y: src_px as u16,
+        dst_y: dst_px as u16,
+        height: span_px as u16,
     })
 }
 
@@ -911,93 +947,145 @@ pub fn detect_2d_rect_move(
     }
     let bbox = (min_gx, min_gy, max_gx, max_gy);
 
-    // 1. Fast path: test previous frame's drag delta directly.
-    if let Some((hdx, hdy)) = hint_delta
-        && let Some(matched) = eval_candidate_delta(
-            prev,
-            curr,
-            dirty_mask,
-            cols,
-            rows,
-            bbox,
-            total_dirty,
-            hdx,
-            hdy,
-            scratch,
-        )
-    {
-        return Some(matched);
+    // 1. Fast path: test previous frame's drag delta, its shake reversal, and half-step directly.
+    if let Some((hdx, hdy)) = hint_delta {
+        let probes = [
+            (hdx, hdy),
+            (hdx.saturating_neg(), hdy.saturating_neg()),
+            (hdx / 2, hdy / 2),
+        ];
+        for (pi, &(px, py)) in probes.iter().enumerate() {
+            if px == 0 && py == 0 {
+                continue;
+            }
+            if pi > 0 && probes[..pi].iter().any(|&(qx, qy)| qx == px && qy == py) {
+                continue;
+            }
+            if let Some(matched) = eval_candidate_delta(
+                prev,
+                curr,
+                dirty_mask,
+                cols,
+                rows,
+                bbox,
+                total_dirty,
+                px,
+                py,
+                scratch,
+            ) {
+                return Some(matched);
+            }
+        }
     }
 
-    // 2. Centered <=640x480 corner-hash voting region across the dirty bounding box.
+    // 2. Multi-anchor corner-hash voting inside <= 640x480 total pixel budget.
+    // Small dirty boxes scan a single region; large 2K/4K windows split the budget across
+    // top-left titlebar, top-right caption buttons, left sidebar, and center interior so
+    // blank white/dark card centers never miss window-perimeter corners during fast drags.
     let bx0 = min_gx * 64;
     let by0 = min_gy * 64;
     let bx1 = ((max_gx + 1) * 64).min(curr.width);
     let by1 = ((max_gy + 1) * 64).min(curr.height);
-    let bw = bx1.saturating_sub(bx0);
-    let bh = by1.saturating_sub(by0);
-    let cx0 = if bw > CORNER_MAX_DIM_W {
-        bx0 + (bw - CORNER_MAX_DIM_W) / 2
-    } else {
-        bx0
-    };
-    let cy0 = if bh > CORNER_MAX_DIM_H {
-        by0 + (bh - CORNER_MAX_DIM_H) / 2
-    } else {
-        by0
-    };
-    let cx1 = (cx0 + CORNER_MAX_DIM_W).min(bx1).min(curr.width.saturating_sub(3));
-    let cy1 = (cy0 + CORNER_MAX_DIM_H).min(by1).min(curr.height.saturating_sub(3));
-    let sx0 = cx0.max(3);
-    let sy0 = cy0.max(3);
-    if cx1 <= sx0 + 16 || cy1 <= sy0 + 16 {
+    let max_x = curr.width.saturating_sub(3);
+    let max_y = curr.height.saturating_sub(3);
+    let rx0 = bx0.max(3);
+    let ry0 = by0.max(3);
+    let rx1 = bx1.min(max_x);
+    let ry1 = by1.min(max_y);
+    if rx1 <= rx0 + 16 || ry1 <= ry0 + 16 {
         return None;
     }
+    let bw = rx1 - rx0;
+    let bh = ry1 - ry0;
+
+    let mut anchors: [(usize, usize, usize, usize); 4] = [(0, 0, 0, 0); 4];
+    let mut anchor_count = 0usize;
+    let mut push_anchor = |x0: usize, y0: usize, x1: usize, y1: usize| {
+        let ax0 = x0.max(rx0);
+        let ay0 = y0.max(ry0);
+        let ax1 = x1.min(rx1);
+        let ay1 = y1.min(ry1);
+        if ax1 > ax0 + 16 && ay1 > ay0 + 16 && anchor_count < anchors.len() {
+            anchors[anchor_count] = (ax0, ay0, ax1, ay1);
+            anchor_count += 1;
+        }
+    };
+
+    if bw <= CORNER_MAX_DIM_W && bh <= CORNER_MAX_DIM_H {
+        push_anchor(rx0, ry0, rx1, ry1);
+    } else {
+        // Top-left titlebar/logo strip (320x128)
+        push_anchor(rx0, ry0, rx0 + 320, ry0 + 128);
+        // Top-right window controls strip (320x128)
+        push_anchor(rx1.saturating_sub(320), ry0, rx1, ry0 + 128);
+        // Left navigation sidebar strip (256x320), shifted below titlebar when tall enough
+        let side_y0 = if bh > 460 {
+            ry0 + (bh - 320) / 2
+        } else {
+            ry0 + 16
+        };
+        push_anchor(rx0, side_y0, rx0 + 256, side_y0 + 320);
+        // Center content anchor (384x360) for large vertical scroll flicks & interior text
+        let mid_x0 = rx0 + bw.saturating_sub(384) / 2;
+        let mid_y0 = ry0 + bh.saturating_sub(360) / 2;
+        push_anchor(mid_x0, mid_y0, mid_x0 + 384, mid_y0 + 360);
+    }
+    if anchor_count == 0 {
+        return None;
+    }
+    let per_anchor_cap = (CORNER_MAX_INSERT / anchor_count).max(24);
 
     let epoch = scratch.next_corner_epoch();
     let mut inserted = 0usize;
-    'prev_scan: for y in sy0..cy1 {
-        let p_row = y * prev.stride;
-        let c_row = y * curr.stride;
-        for x in sx0..cx1 {
-            let po = p_row + x * 4;
-            let co = c_row + x * 4;
-            // Skip stationary background corners immediately.
-            if prev.data[po] == curr.data[co]
-                && prev.data[po + 1] == curr.data[co + 1]
-                && prev.data[po + 2] == curr.data[co + 2]
-            {
-                continue;
-            }
-            let g = rgb_grad(prev.data, prev.stride, x, y);
-            if g < CORNER_GRAD_THRESHOLD {
-                continue;
-            }
-            let h = patch_hash_5x5(prev.data, prev.stride, x, y);
-            let score = (u64::from(g) << 16) | (h & 0xFFFF);
-            if !is_local_max_corner(prev.data, prev.stride, x, y, score, sx0, sy0, cx1, cy1) {
-                continue;
-            }
-            let mut slot_idx = ((h ^ (h >> 32)) as usize) & CORNER_TABLE_MASK;
-            for _ in 0..16 {
-                let slot = scratch.corner_table[slot_idx];
-                if slot.epoch != epoch {
-                    scratch.corner_table[slot_idx] = CornerHashSlot {
-                        hash: h,
-                        epoch,
-                        x: x.min(u16::MAX as usize) as u16,
-                        y: y.min(u16::MAX as usize) as u16,
-                    };
-                    inserted += 1;
-                    break;
+    'prev_anchors: for &(ax0, ay0, ax1, ay1) in &anchors[..anchor_count] {
+        let mut box_inserted = 0usize;
+        'prev_scan: for y in ay0..ay1 {
+            let p_row = y * prev.stride;
+            let c_row = y * curr.stride;
+            for x in ax0..ax1 {
+                let po = p_row + x * 4;
+                let co = c_row + x * 4;
+                // Skip stationary background corners immediately.
+                if prev.data[po] == curr.data[co]
+                    && prev.data[po + 1] == curr.data[co + 1]
+                    && prev.data[po + 2] == curr.data[co + 2]
+                {
+                    continue;
                 }
-                if slot.hash == h {
-                    break;
+                let g = rgb_grad(prev.data, prev.stride, x, y);
+                if g < CORNER_GRAD_THRESHOLD {
+                    continue;
                 }
-                slot_idx = (slot_idx + 1) & CORNER_TABLE_MASK;
-            }
-            if inserted >= CORNER_MAX_INSERT {
-                break 'prev_scan;
+                let h = patch_hash_5x5(prev.data, prev.stride, x, y);
+                let score = (u64::from(g) << 16) | (h & 0xFFFF);
+                if !is_local_max_corner(prev.data, prev.stride, x, y, score, ax0, ay0, ax1, ay1) {
+                    continue;
+                }
+                let mut slot_idx = ((h ^ (h >> 32)) as usize) & CORNER_TABLE_MASK;
+                for _ in 0..16 {
+                    let slot = scratch.corner_table[slot_idx];
+                    if slot.epoch != epoch {
+                        scratch.corner_table[slot_idx] = CornerHashSlot {
+                            hash: h,
+                            epoch,
+                            x: x.min(u16::MAX as usize) as u16,
+                            y: y.min(u16::MAX as usize) as u16,
+                        };
+                        inserted += 1;
+                        box_inserted += 1;
+                        break;
+                    }
+                    if slot.hash == h {
+                        break;
+                    }
+                    slot_idx = (slot_idx + 1) & CORNER_TABLE_MASK;
+                }
+                if inserted >= CORNER_MAX_INSERT {
+                    break 'prev_anchors;
+                }
+                if box_inserted >= per_anchor_cap {
+                    break 'prev_scan;
+                }
             }
         }
     }
@@ -1011,59 +1099,66 @@ pub fn detect_2d_rect_move(
     let mut vote_len = 0usize;
     let mut curr_corners = 0usize;
 
-    'curr_scan: for y in sy0..cy1 {
-        let p_row = y * prev.stride;
-        let c_row = y * curr.stride;
-        for x in sx0..cx1 {
-            let po = p_row + x * 4;
-            let co = c_row + x * 4;
-            if prev.data[po] == curr.data[co]
-                && prev.data[po + 1] == curr.data[co + 1]
-                && prev.data[po + 2] == curr.data[co + 2]
-            {
-                continue;
-            }
-            let g = rgb_grad(curr.data, curr.stride, x, y);
-            if g < CORNER_GRAD_THRESHOLD {
-                continue;
-            }
-            let h = patch_hash_5x5(curr.data, curr.stride, x, y);
-            let score = (u64::from(g) << 16) | (h & 0xFFFF);
-            if !is_local_max_corner(curr.data, curr.stride, x, y, score, sx0, sy0, cx1, cy1) {
-                continue;
-            }
-            curr_corners += 1;
-            let mut slot_idx = ((h ^ (h >> 32)) as usize) & CORNER_TABLE_MASK;
-            for _ in 0..16 {
-                let slot = scratch.corner_table[slot_idx];
-                if slot.epoch != epoch {
-                    break;
+    'curr_anchors: for &(ax0, ay0, ax1, ay1) in &anchors[..anchor_count] {
+        let mut box_curr = 0usize;
+        'curr_scan: for y in ay0..ay1 {
+            let p_row = y * prev.stride;
+            let c_row = y * curr.stride;
+            for x in ax0..ax1 {
+                let po = p_row + x * 4;
+                let co = c_row + x * 4;
+                if prev.data[po] == curr.data[co]
+                    && prev.data[po + 1] == curr.data[co + 1]
+                    && prev.data[po + 2] == curr.data[co + 2]
+                {
+                    continue;
                 }
-                if slot.hash == h {
-                    let dx = x as i32 - i32::from(slot.x);
-                    let dy = y as i32 - i32::from(slot.y);
-                    if dx != 0 || dy != 0 {
-                        if let Some(entry) = votes[..vote_len]
-                            .iter_mut()
-                            .find(|v| v.0 == dx && v.1 == dy)
-                        {
-                            entry.2 = entry.2.saturating_add(1);
-                        } else if vote_len < votes.len() {
-                            votes[vote_len] = (dx, dy, 1);
-                            vote_len += 1;
-                        } else if let Some(min_entry) =
-                            votes.iter_mut().min_by_key(|v| v.2)
-                            && min_entry.2 == 1
-                        {
-                            *min_entry = (dx, dy, 1);
-                        }
+                let g = rgb_grad(curr.data, curr.stride, x, y);
+                if g < CORNER_GRAD_THRESHOLD {
+                    continue;
+                }
+                let h = patch_hash_5x5(curr.data, curr.stride, x, y);
+                let score = (u64::from(g) << 16) | (h & 0xFFFF);
+                if !is_local_max_corner(curr.data, curr.stride, x, y, score, ax0, ay0, ax1, ay1) {
+                    continue;
+                }
+                curr_corners += 1;
+                box_curr += 1;
+                let mut slot_idx = ((h ^ (h >> 32)) as usize) & CORNER_TABLE_MASK;
+                for _ in 0..16 {
+                    let slot = scratch.corner_table[slot_idx];
+                    if slot.epoch != epoch {
+                        break;
                     }
-                    break;
+                    if slot.hash == h {
+                        let dx = x as i32 - i32::from(slot.x);
+                        let dy = y as i32 - i32::from(slot.y);
+                        if dx != 0 || dy != 0 {
+                            if let Some(entry) = votes[..vote_len]
+                                .iter_mut()
+                                .find(|v| v.0 == dx && v.1 == dy)
+                            {
+                                entry.2 = entry.2.saturating_add(1);
+                            } else if vote_len < votes.len() {
+                                votes[vote_len] = (dx, dy, 1);
+                                vote_len += 1;
+                            } else if let Some(min_entry) =
+                                votes.iter_mut().min_by_key(|v| v.2)
+                                && min_entry.2 == 1
+                            {
+                                *min_entry = (dx, dy, 1);
+                            }
+                        }
+                        break;
+                    }
+                    slot_idx = (slot_idx + 1) & CORNER_TABLE_MASK;
                 }
-                slot_idx = (slot_idx + 1) & CORNER_TABLE_MASK;
-            }
-            if curr_corners >= CORNER_MAX_INSERT {
-                break 'curr_scan;
+                if curr_corners >= CORNER_MAX_INSERT {
+                    break 'curr_anchors;
+                }
+                if box_curr >= per_anchor_cap {
+                    break 'curr_scan;
+                }
             }
         }
     }

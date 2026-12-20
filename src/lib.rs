@@ -1511,4 +1511,179 @@ mod tests {
         };
         assert!(detect_2d_rect_move(&pv, &cv, &mask, cols, rows, None, &mut scratch).is_none());
     }
+
+    #[test]
+    fn test_detect_2d_rect_move_2k_blank_center_and_reversal() {
+        let w = 2560usize;
+        let h = 1440usize;
+        let stride = w * 4;
+        let render_scene = |wx: usize, wy: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; stride * h];
+            // Flat desktop background
+            for y in 0..h {
+                for x in 0..w {
+                    let o = y * stride + x * 4;
+                    buf[o] = 38;
+                    buf[o + 1] = 88;
+                    buf[o + 2] = 172;
+                    buf[o + 3] = 255;
+                }
+            }
+            // Large 1280x900 window whose center 700x550 is completely blank solid white.
+            let ww = 1280usize;
+            let wh = 900usize;
+            for y in wy..wy + wh {
+                for x in wx..wx + ww {
+                    let o = y * stride + x * 4;
+                    buf[o] = 255;
+                    buf[o + 1] = 255;
+                    buf[o + 2] = 255;
+                    buf[o + 3] = 255;
+                }
+            }
+            // Top 48px titlebar with distinct high-contrast logo/caption blocks
+            for y in wy..wy + 48 {
+                for x in wx..wx + ww {
+                    let o = y * stride + x * 4;
+                    buf[o] = 240;
+                    buf[o + 1] = 242;
+                    buf[o + 2] = 246;
+                    buf[o + 3] = 255;
+                }
+            }
+            for i in 0..8usize {
+                let ix = wx + 24 + i * 28;
+                let iy = wy + 12;
+                for y in iy..iy + 16 {
+                    for x in ix..ix + 12 {
+                        let o = y * stride + x * 4;
+                        buf[o] = (i * 31) as u8;
+                        buf[o + 1] = (40 + i * 19) as u8;
+                        buf[o + 2] = (190 - i * 17) as u8;
+                    }
+                }
+                let rx = wx + ww - 220 + i * 24;
+                for y in iy..iy + 14 {
+                    for x in rx..rx + 10 {
+                        let o = y * stride + x * 4;
+                        buf[o] = (200 - i * 21) as u8;
+                        buf[o + 1] = (60 + i * 13) as u8;
+                        buf[o + 2] = (90 + i * 15) as u8;
+                    }
+                }
+            }
+            // Left 160px navigation sidebar icons
+            for i in 0..6usize {
+                let ix = wx + 28 + (i % 2) * 44;
+                let iy = wy + 260 + i * 54;
+                for y in iy..iy + 18 {
+                    for x in ix..ix + 18 {
+                        let o = y * stride + x * 4;
+                        buf[o] = (30 + i * 35) as u8;
+                        buf[o + 1] = (110 + i * 17) as u8;
+                        buf[o + 2] = (220 - i * 29) as u8;
+                    }
+                }
+            }
+            buf
+        };
+
+        let frame_a = render_scene(600, 260);
+        let frame_b = render_scene(638, 234); // dx = +38, dy = -26
+        let (mask_ab, cols, rows) = build_dirty_mask(&frame_a, &frame_b, w, h);
+        let mut scratch = ScrollScratch::default();
+        let pv_a = TileView {
+            data: &frame_a,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let cv_b = TileView {
+            data: &frame_b,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let mv = detect_2d_rect_move(&pv_a, &cv_b, &mask_ab, cols, rows, None, &mut scratch)
+            .expect("multi-anchor perimeter scan must detect 2K blank-center window drag");
+        assert_eq!((mv.dx, mv.dy), (38, -26));
+
+        // Immediate direction reversal with stale hint (+38, -26) must match (-38, +26) in O(1).
+        let (mask_ba, _, _) = build_dirty_mask(&frame_b, &frame_a, w, h);
+        let mv_rev =
+            detect_2d_rect_move(&cv_b, &pv_a, &mask_ba, cols, rows, Some((38, -26)), &mut scratch)
+                .expect("reversal hint probe must detect shake reversal");
+        assert_eq!((mv_rev.dx, mv_rev.dy), (-38, 26));
+    }
+
+    #[test]
+    fn test_vertical_scroll_trims_static_browser_toolbar_and_taskbar() {
+        let w = 1280usize;
+        let h = 720usize;
+        let stride = w * 4;
+        let mut prev = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                if y < 56 {
+                    // Static browser tab/URL bar
+                    prev[off] = ((x * 5 + y * 3) & 0xFF) as u8;
+                    prev[off + 1] = 220;
+                    prev[off + 2] = 230;
+                } else if y >= 672 {
+                    // Static bottom taskbar
+                    prev[off] = 40;
+                    prev[off + 1] = ((x * 7 + y) & 0xFF) as u8;
+                    prev[off + 2] = 60;
+                } else {
+                    // Scrollable webpage content with unique per-row signatures
+                    prev[off] = ((y * 19 + (x & 31)) & 0xFF) as u8;
+                    prev[off + 1] = ((y * 37 + x * 3) & 0xFF) as u8;
+                    prev[off + 2] = ((y * 13 + 90) & 0xFF) as u8;
+                }
+                prev[off + 3] = 255;
+            }
+        }
+        let mut curr = prev.clone();
+        let dy = 48usize;
+        // Scroll ONLY the viewport [56..672) upward by 48px.
+        for y in 56..(672 - dy) {
+            let dst_off = y * stride;
+            let src_off = (y + dy) * stride;
+            curr[dst_off..dst_off + stride].copy_from_slice(&prev[src_off..src_off + stride]);
+        }
+        // Newly revealed webpage rows at [624..672)
+        for y in (672 - dy)..672 {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                curr[off] = ((y * 41 + x) & 0xFF) as u8;
+                curr[off + 1] = 180;
+                curr[off + 2] = ((y * 23) & 0xFF) as u8;
+                curr[off + 3] = 255;
+            }
+        }
+        let pv = TileView {
+            data: &prev,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let cv = TileView {
+            data: &curr,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let mut scratch = ScrollScratch::new();
+        let mv = detect_vertical_scroll_in_band(&pv, &cv, 0, w, 160, &mut scratch)
+            .expect("expected viewport scroll match");
+        assert_eq!(mv.dy, -48);
+        assert_eq!(mv.src_y, 104);
+        assert_eq!(mv.dst_y, 56);
+        assert_eq!(mv.height, 568);
+    }
 }
