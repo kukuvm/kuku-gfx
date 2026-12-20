@@ -545,7 +545,7 @@ fn row_matches_shifted(
     let p_row = sy * prev.stride + sx0 * 4;
     let c_row = dst_y * curr.stride + dst_x0 * 4;
     let span = dst_x1 - dst_x0;
-    let step = if span > 64 { 4 } else { 1 };
+    let step = if span > 128 { 2 } else { 1 };
     let mut checked = 0usize;
     let mut matched = 0usize;
     let mut i = 0usize;
@@ -561,7 +561,7 @@ fn row_matches_shifted(
         checked += 1;
         i += step;
     }
-    checked > 0 && matched * 100 >= checked * 90
+    checked > 0 && matched * 100 >= checked * 98
 }
 
 #[inline]
@@ -585,7 +585,7 @@ fn col_matches_shifted(
     }
     let sx = src_x as usize;
     let span = dst_y1 - dst_y0;
-    let step = if span > 64 { 4 } else { 1 };
+    let step = if span > 128 { 2 } else { 1 };
     let mut checked = 0usize;
     let mut matched = 0usize;
     let mut i = 0usize;
@@ -603,7 +603,7 @@ fn col_matches_shifted(
         checked += 1;
         i += step;
     }
-    checked > 0 && matched * 100 >= checked * 90
+    checked > 0 && matched * 100 >= checked * 98
 }
 
 #[allow(clippy::too_many_arguments)]
