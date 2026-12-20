@@ -15,8 +15,8 @@ use core::fmt;
 
 pub use decoder::TileDecoder;
 pub use diff::{
-    SampleMode, ScrollMoveMatch, ScrollScratch, detect_vertical_scroll,
-    detect_vertical_scroll_in_band, has_tile_changed,
+    Rect2dMoveMatch, SampleMode, ScrollMoveMatch, ScrollScratch, detect_2d_rect_move,
+    detect_vertical_scroll, detect_vertical_scroll_in_band, has_tile_changed,
 };
 pub use encoder::TileEncoder;
 
@@ -1295,5 +1295,220 @@ mod tests {
 
         // Static sidebar band must NOT report any scroll.
         assert!(detect_vertical_scroll_in_band(&pv, &cv, 0, 256, 160, &mut scratch).is_none());
+    }
+
+    fn make_drag_scene(
+        w: usize,
+        h: usize,
+        win_x: usize,
+        win_y: usize,
+        win_w: usize,
+        win_h: usize,
+        widget_tick: u8,
+    ) -> Vec<u8> {
+        let stride = w * 4;
+        let mut buf = vec![0u8; stride * h];
+        // Wallpaper background with smooth blue gradient + desktop icon grid.
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                buf[off] = ((x * 2 + y) & 0x7F) as u8;
+                buf[off + 1] = (40 + (y * 120) / h) as u8;
+                buf[off + 2] = (140 + (x * 90) / w) as u8;
+                buf[off + 3] = 255;
+            }
+        }
+        // Desktop icons along left column.
+        for row in 0..6 {
+            let ix = 24;
+            let iy = 24 + row * 80;
+            for y in iy..(iy + 32).min(h) {
+                for x in ix..(ix + 32).min(w) {
+                    let off = y * stride + x * 4;
+                    buf[off] = ((x * 13 + row * 37) & 0xFF) as u8;
+                    buf[off + 1] = ((y * 17 + row * 53) & 0xFF) as u8;
+                    buf[off + 2] = 220;
+                    buf[off + 3] = 255;
+                }
+            }
+        }
+        // Rigid UI window with high-contrast chrome, text-like stripes, and grid lines.
+        let x1 = (win_x + win_w).min(w);
+        let y1 = (win_y + win_h).min(h);
+        for y in win_y..y1 {
+            let ly = y - win_y;
+            for x in win_x..x1 {
+                let lx = x - win_x;
+                let off = y * stride + x * 4;
+                if lx < 2 || ly < 2 || lx + 2 >= win_w || ly + 2 >= win_h {
+                    buf[off] = 40;
+                    buf[off + 1] = 48;
+                    buf[off + 2] = 64;
+                    buf[off + 3] = 255;
+                } else if ly < 36 {
+                    // Titlebar with buttons / text blocks.
+                    let is_text = (lx % 18 < 10) && (12..24).contains(&ly);
+                    buf[off] = if is_text { 30 } else { 228 };
+                    buf[off + 1] = if is_text { 36 } else { 232 };
+                    buf[off + 2] = if is_text { 48 } else { 242 };
+                    buf[off + 3] = 255;
+                } else if lx < 110 {
+                    // Sidebar with distinct rows.
+                    let is_item = (ly % 32) < 12 && (16..96).contains(&lx) && (lx % 12 < 7);
+                    buf[off] = if is_item { 50 } else { 242 };
+                    buf[off + 1] = if is_item { 90 } else { 244 };
+                    buf[off + 2] = if is_item { 210 } else { 248 };
+                    buf[off + 3] = 255;
+                } else {
+                    // Main content cards + crisp pseudo-text corners.
+                    let in_card = (lx % 96) > 8 && (ly % 64) > 8;
+                    let is_glyph = in_card && ((lx ^ ly) % 19 < 4) && ((lx + ly * 3) % 11 < 4);
+                    if is_glyph {
+                        buf[off] = 28;
+                        buf[off + 1] = 32;
+                        buf[off + 2] = 42;
+                    } else if in_card {
+                        buf[off] = 252;
+                        buf[off + 1] = 252;
+                        buf[off + 2] = 254;
+                    } else {
+                        buf[off] = 235;
+                        buf[off + 1] = 238;
+                        buf[off + 2] = 244;
+                    }
+                    buf[off + 3] = 255;
+                }
+            }
+        }
+        // Optional interior live animated widget region.
+        if widget_tick > 0 {
+            let wx0 = (win_x + 140).min(w);
+            let wy0 = (win_y + 60).min(h);
+            let wx1 = (wx0 + 96).min(w);
+            let wy1 = (wy0 + 64).min(h);
+            for y in wy0..wy1 {
+                for x in wx0..wx1 {
+                    let off = y * stride + x * 4;
+                    buf[off] = ((x * 5 + y * 3 + usize::from(widget_tick) * 41) & 0xFF) as u8;
+                    buf[off + 1] = ((x * 7 + usize::from(widget_tick) * 73) & 0xFF) as u8;
+                    buf[off + 2] = 180;
+                    buf[off + 3] = 255;
+                }
+            }
+        }
+        buf
+    }
+
+    fn build_dirty_mask(prev: &[u8], curr: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
+        let cols = w.div_ceil(64);
+        let rows = h.div_ceil(64);
+        let row_bytes = cols.div_ceil(8);
+        let mut mask = vec![0u8; row_bytes * rows];
+        let stride = w * 4;
+        for gy in 0..rows {
+            let y0 = gy * 64;
+            let th = 64.min(h - y0);
+            for gx in 0..cols {
+                let x0 = gx * 64;
+                let tw = 64.min(w - x0);
+                let pv = TileView {
+                    data: &prev[y0 * stride + x0 * 4..],
+                    width: tw,
+                    height: th,
+                    stride,
+                    format: PixelFormat::Rgba8,
+                };
+                let cv = TileView {
+                    data: &curr[y0 * stride + x0 * 4..],
+                    width: tw,
+                    height: th,
+                    stride,
+                    format: PixelFormat::Rgba8,
+                };
+                if has_tile_changed(&pv, &cv, SampleMode::Exact) {
+                    mask[gy * row_bytes + (gx >> 3)] |= 1 << (gx & 7);
+                }
+            }
+        }
+        (mask, cols, rows)
+    }
+
+    #[test]
+    fn test_2d_rect_move_detects_odd_horizontal_large_and_widget_drags() {
+        let w = 1280usize;
+        let h = 720usize;
+        let stride = w * 4;
+        let mut scratch = ScrollScratch::new();
+
+        for (dx, dy, tick_a, tick_b) in [
+            (13i32, 9i32, 0u8, 0u8),
+            (-24i32, 0i32, 0u8, 0u8),
+            (140i32, -95i32, 0u8, 0u8),
+            (19i32, 11i32, 1u8, 2u8),
+        ] {
+            let wx0 = 260usize;
+            let wy0 = 180usize;
+            let prev = make_drag_scene(w, h, wx0, wy0, 520, 380, tick_a);
+            let curr = make_drag_scene(
+                w,
+                h,
+                (wx0 as i32 + dx) as usize,
+                (wy0 as i32 + dy) as usize,
+                520,
+                380,
+                tick_b,
+            );
+            let (mask, cols, rows) = build_dirty_mask(&prev, &curr, w, h);
+            let pv = TileView {
+                data: &prev,
+                width: w,
+                height: h,
+                stride,
+                format: PixelFormat::Rgba8,
+            };
+            let cv = TileView {
+                data: &curr,
+                width: w,
+                height: h,
+                stride,
+                format: PixelFormat::Rgba8,
+            };
+            let mv = detect_2d_rect_move(&pv, &cv, &mask, cols, rows, None, &mut scratch)
+                .unwrap_or_else(|| panic!("expected drag match for delta ({dx}, {dy})"));
+            assert_eq!((mv.dx, mv.dy), (dx, dy));
+            assert!(mv.matched_tiles >= 4);
+            assert!(mv.coverage_pct >= 58);
+
+            // Fast-path hint_delta verification.
+            let mv_hint =
+                detect_2d_rect_move(&pv, &cv, &mask, cols, rows, Some((dx, dy)), &mut scratch)
+                    .expect("hint_delta fast path must match");
+            assert_eq!((mv_hint.dx, mv_hint.dy), (dx, dy));
+        }
+
+        // Non-rigid pseudo-random noise must be rejected cleanly.
+        let mut seed: u32 = 0x1357_9BDF;
+        let mut next_b = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let noise_a: Vec<u8> = (0..w * h * 4).map(|_| next_b()).collect();
+        let noise_b: Vec<u8> = (0..w * h * 4).map(|_| next_b()).collect();
+        let (mask, cols, rows) = build_dirty_mask(&noise_a, &noise_b, w, h);
+        let pv = TileView {
+            data: &noise_a,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let cv = TileView {
+            data: &noise_b,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        assert!(detect_2d_rect_move(&pv, &cv, &mask, cols, rows, None, &mut scratch).is_none());
     }
 }

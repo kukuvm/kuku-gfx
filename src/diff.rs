@@ -39,8 +39,38 @@ pub struct ScrollMoveMatch {
     pub height: u16,
 }
 
+/// Detected 2D rigid window-drag translation suitable for `MoveRectOp` (`dx`, `dy` may be odd).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect2dMoveMatch {
+    pub dx: i32,
+    pub dy: i32,
+    pub src_x: u16,
+    pub src_y: u16,
+    pub dst_x: u16,
+    pub dst_y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub matched_tiles: u16,
+    pub coverage_pct: u8,
+}
+
 const MAX_SCROLL_HASH_ROWS: usize = 2160;
 const MIN_SCROLL_SHIFT_PX: usize = 8;
+const CORNER_TABLE_SIZE: usize = 2048;
+const CORNER_TABLE_MASK: usize = CORNER_TABLE_SIZE - 1;
+const CORNER_MAX_INSERT: usize = 512;
+const CORNER_MAX_DIM_W: usize = 640;
+const CORNER_MAX_DIM_H: usize = 480;
+const CORNER_GRAD_THRESHOLD: u32 = 24;
+const CORNER_RADIUS: usize = 7;
+
+#[derive(Clone, Copy)]
+struct CornerHashSlot {
+    hash: u64,
+    epoch: u32,
+    x: u16,
+    y: u16,
+}
 
 #[inline]
 fn hash_row_fnv1a(row: &[u8]) -> u64 {
@@ -65,10 +95,13 @@ fn hash_row_fnv1a(row: &[u8]) -> u64 {
     h
 }
 
-/// Reusable scratch buffers for zero-allocation vertical scroll detection across frames.
+/// Reusable scratch buffers for zero-allocation scroll and 2D window-drag detection across frames.
 pub struct ScrollScratch {
     prev_hashes: alloc::vec::Vec<u64>,
     curr_hashes: alloc::vec::Vec<u64>,
+    corner_table: alloc::vec::Vec<CornerHashSlot>,
+    corner_epoch: u32,
+    matched_tiles: alloc::vec::Vec<u8>,
 }
 
 impl Default for ScrollScratch {
@@ -82,12 +115,42 @@ impl ScrollScratch {
         Self {
             prev_hashes: alloc::vec::Vec::new(),
             curr_hashes: alloc::vec::Vec::new(),
+            corner_table: alloc::vec::Vec::new(),
+            corner_epoch: 0,
+            matched_tiles: alloc::vec::Vec::new(),
         }
     }
 
     pub fn clear(&mut self) {
         self.prev_hashes.clear();
         self.curr_hashes.clear();
+        self.corner_table.clear();
+        self.corner_epoch = 0;
+        self.matched_tiles.clear();
+    }
+
+    #[inline]
+    fn next_corner_epoch(&mut self) -> u32 {
+        if self.corner_table.len() != CORNER_TABLE_SIZE {
+            self.corner_table.resize(
+                CORNER_TABLE_SIZE,
+                CornerHashSlot {
+                    hash: 0,
+                    epoch: 0,
+                    x: 0,
+                    y: 0,
+                },
+            );
+            self.corner_epoch = 0;
+        }
+        self.corner_epoch = self.corner_epoch.wrapping_add(1);
+        if self.corner_epoch == 0 {
+            for slot in &mut self.corner_table {
+                slot.epoch = 0;
+            }
+            self.corner_epoch = 1;
+        }
+        self.corner_epoch
     }
 }
 
@@ -300,6 +363,737 @@ pub fn detect_vertical_scroll(
 ) -> Option<ScrollMoveMatch> {
     let mut scratch = ScrollScratch::new();
     detect_vertical_scroll_in_band(prev, curr, 0, curr.width, max_shift_px, &mut scratch)
+}
+
+#[inline]
+fn dirty_bit(mask: &[u8], row_bytes: usize, gx: usize, gy: usize) -> bool {
+    let byte_idx = gy * row_bytes + (gx >> 3);
+    mask.get(byte_idx)
+        .is_some_and(|b| ((*b >> (gx & 7)) & 1) != 0)
+}
+
+#[inline]
+fn tile_row_equal(
+    prev: &TileView<'_>,
+    curr: &TileView<'_>,
+    src_x: usize,
+    src_y: usize,
+    dst_x: usize,
+    dst_y: usize,
+    row_bytes: usize,
+) -> bool {
+    let p_off = src_y * prev.stride + src_x * 4;
+    let c_off = dst_y * curr.stride + dst_x * 4;
+    prev.data[p_off..p_off + row_bytes] == curr.data[c_off..c_off + row_bytes]
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn tiles_equal_shifted(
+    prev: &TileView<'_>,
+    curr: &TileView<'_>,
+    src_x: usize,
+    src_y: usize,
+    dst_x: usize,
+    dst_y: usize,
+    tw: usize,
+    th: usize,
+) -> bool {
+    let row_bytes = tw * 4;
+    if th >= 4 {
+        let p0 = 0usize;
+        let p1 = th / 3;
+        let p2 = (th * 2) / 3;
+        let p3 = th - 1;
+        if !tile_row_equal(prev, curr, src_x, src_y + p0, dst_x, dst_y + p0, row_bytes)
+            || !tile_row_equal(prev, curr, src_x, src_y + p1, dst_x, dst_y + p1, row_bytes)
+            || !tile_row_equal(prev, curr, src_x, src_y + p2, dst_x, dst_y + p2, row_bytes)
+            || !tile_row_equal(prev, curr, src_x, src_y + p3, dst_x, dst_y + p3, row_bytes)
+        {
+            return false;
+        }
+    }
+    for y in 0..th {
+        if !tile_row_equal(prev, curr, src_x, src_y + y, dst_x, dst_y + y, row_bytes) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn is_tile_uniform_rgb(view: &TileView<'_>, x0: usize, y0: usize, tw: usize, th: usize) -> bool {
+    if tw == 0 || th == 0 {
+        return true;
+    }
+    let first_off = y0 * view.stride + x0 * 4;
+    let r0 = view.data[first_off];
+    let g0 = view.data[first_off + 1];
+    let b0 = view.data[first_off + 2];
+    for y in (0..th).step_by(2) {
+        let row_off = (y0 + y) * view.stride + x0 * 4;
+        for x in (0..tw).step_by(2) {
+            let off = row_off + x * 4;
+            if view.data[off] != r0 || view.data[off + 1] != g0 || view.data[off + 2] != b0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn rgb_grad(data: &[u8], stride: usize, x: usize, y: usize) -> u32 {
+    let off = y * stride + x * 4;
+    let r_off = off + 4;
+    let d_off = off + stride;
+    let pr = data[off];
+    let pg = data[off + 1];
+    let pb = data[off + 2];
+    let rr = data[r_off];
+    let rg = data[r_off + 1];
+    let rb = data[r_off + 2];
+    let dr = data[d_off];
+    let dg = data[d_off + 1];
+    let db = data[d_off + 2];
+    if pr == rr && pg == rg && pb == rb && pr == dr && pg == dg && pb == db {
+        return 0;
+    }
+    u32::from(pr.abs_diff(rr))
+        + u32::from(pg.abs_diff(rg))
+        + u32::from(pb.abs_diff(rb))
+        + u32::from(pr.abs_diff(dr))
+        + u32::from(pg.abs_diff(dg))
+        + u32::from(pb.abs_diff(db))
+}
+
+#[inline]
+fn patch_hash_5x5(data: &[u8], stride: usize, cx: usize, cy: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for dy in 0..5usize {
+        let row = (cy + dy - 2) * stride + (cx - 2) * 4;
+        for dx in 0..5usize {
+            let off = row + dx * 4;
+            h ^= u64::from(data[off]);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            h ^= u64::from(data[off + 1]);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            h ^= u64::from(data[off + 2]);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn is_local_max_corner(
+    data: &[u8],
+    stride: usize,
+    cx: usize,
+    cy: usize,
+    score: u64,
+    x_lo: usize,
+    y_lo: usize,
+    x_hi: usize,
+    y_hi: usize,
+) -> bool {
+    let sx = cx.saturating_sub(CORNER_RADIUS).max(x_lo);
+    let sy = cy.saturating_sub(CORNER_RADIUS).max(y_lo);
+    let ex = (cx + CORNER_RADIUS + 1).min(x_hi);
+    let ey = (cy + CORNER_RADIUS + 1).min(y_hi);
+    for ny in sy..ey {
+        for nx in sx..ex {
+            if nx == cx && ny == cy {
+                continue;
+            }
+            let g = rgb_grad(data, stride, nx, ny);
+            if g < CORNER_GRAD_THRESHOLD {
+                continue;
+            }
+            let nh = patch_hash_5x5(data, stride, nx, ny);
+            let nscore = (u64::from(g) << 16) | (nh & 0xFFFF);
+            if nscore >= score {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn row_matches_shifted(
+    prev: &TileView<'_>,
+    curr: &TileView<'_>,
+    dx: i32,
+    dy: i32,
+    dst_x0: usize,
+    dst_x1: usize,
+    dst_y: usize,
+) -> bool {
+    if dst_x1 <= dst_x0 {
+        return false;
+    }
+    let src_y = dst_y as i32 - dy;
+    let src_x0 = dst_x0 as i32 - dx;
+    let src_x1 = dst_x1 as i32 - dx;
+    if src_y < 0 || src_y >= prev.height as i32 || src_x0 < 0 || src_x1 > prev.width as i32 {
+        return false;
+    }
+    let sy = src_y as usize;
+    let sx0 = src_x0 as usize;
+    let p_row = sy * prev.stride + sx0 * 4;
+    let c_row = dst_y * curr.stride + dst_x0 * 4;
+    let span = dst_x1 - dst_x0;
+    let step = if span > 64 { 4 } else { 1 };
+    let mut checked = 0usize;
+    let mut matched = 0usize;
+    let mut i = 0usize;
+    while i < span {
+        let po = p_row + i * 4;
+        let co = c_row + i * 4;
+        if prev.data[po] == curr.data[co]
+            && prev.data[po + 1] == curr.data[co + 1]
+            && prev.data[po + 2] == curr.data[co + 2]
+        {
+            matched += 1;
+        }
+        checked += 1;
+        i += step;
+    }
+    checked > 0 && matched * 100 >= checked * 90
+}
+
+#[inline]
+fn col_matches_shifted(
+    prev: &TileView<'_>,
+    curr: &TileView<'_>,
+    dx: i32,
+    dy: i32,
+    dst_x: usize,
+    dst_y0: usize,
+    dst_y1: usize,
+) -> bool {
+    if dst_y1 <= dst_y0 {
+        return false;
+    }
+    let src_x = dst_x as i32 - dx;
+    let src_y0 = dst_y0 as i32 - dy;
+    let src_y1 = dst_y1 as i32 - dy;
+    if src_x < 0 || src_x >= prev.width as i32 || src_y0 < 0 || src_y1 > prev.height as i32 {
+        return false;
+    }
+    let sx = src_x as usize;
+    let span = dst_y1 - dst_y0;
+    let step = if span > 64 { 4 } else { 1 };
+    let mut checked = 0usize;
+    let mut matched = 0usize;
+    let mut i = 0usize;
+    while i < span {
+        let dy_cur = dst_y0 + i;
+        let sy_cur = (dy_cur as i32 - dy) as usize;
+        let po = sy_cur * prev.stride + sx * 4;
+        let co = dy_cur * curr.stride + dst_x * 4;
+        if prev.data[po] == curr.data[co]
+            && prev.data[po + 1] == curr.data[co + 1]
+            && prev.data[po + 2] == curr.data[co + 2]
+        {
+            matched += 1;
+        }
+        checked += 1;
+        i += step;
+    }
+    checked > 0 && matched * 100 >= checked * 90
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_candidate_delta(
+    prev: &TileView<'_>,
+    curr: &TileView<'_>,
+    dirty_mask: &[u8],
+    cols: usize,
+    rows: usize,
+    bbox: (usize, usize, usize, usize),
+    total_dirty: usize,
+    dx: i32,
+    dy: i32,
+    scratch: &mut ScrollScratch,
+) -> Option<Rect2dMoveMatch> {
+    let w = curr.width;
+    let h = curr.height;
+    if (dx == 0 && dy == 0)
+        || dx.unsigned_abs() as usize >= w
+        || dy.unsigned_abs() as usize >= h
+    {
+        return None;
+    }
+    let mask_row_bytes = cols.div_ceil(8);
+    let total_tiles = cols * rows;
+    if scratch.matched_tiles.len() < total_tiles {
+        scratch.matched_tiles.resize(total_tiles, 0);
+    }
+    scratch.matched_tiles[..total_tiles].fill(0);
+
+    let (min_gx, min_gy, max_gx, max_gy) = bbox;
+    let mut matched_count = 0usize;
+    let mut non_solid_matched = 0usize;
+    let mut m_min_gx = cols;
+    let mut m_min_gy = rows;
+    let mut m_max_gx = 0usize;
+    let mut m_max_gy = 0usize;
+
+    for gy in min_gy..=max_gy {
+        let dst_y = gy * 64;
+        let th = 64.min(h - dst_y);
+        let src_y = dst_y as i32 - dy;
+        if src_y < 0 || src_y + th as i32 > h as i32 {
+            continue;
+        }
+        for gx in min_gx..=max_gx {
+            if !dirty_bit(dirty_mask, mask_row_bytes, gx, gy) {
+                continue;
+            }
+            let dst_x = gx * 64;
+            let tw = 64.min(w - dst_x);
+            let src_x = dst_x as i32 - dx;
+            if src_x < 0 || src_x + tw as i32 > w as i32 {
+                continue;
+            }
+            if !tiles_equal_shifted(
+                prev,
+                curr,
+                src_x as usize,
+                src_y as usize,
+                dst_x,
+                dst_y,
+                tw,
+                th,
+            ) {
+                continue;
+            }
+            // Reject stationary solid tiles where destination itself did not change visually.
+            let is_uniform = is_tile_uniform_rgb(curr, dst_x, dst_y, tw, th);
+            if is_uniform && tiles_equal_shifted(prev, curr, dst_x, dst_y, dst_x, dst_y, tw, th) {
+                continue;
+            }
+            scratch.matched_tiles[gy * cols + gx] = 1;
+            matched_count += 1;
+            if !is_uniform {
+                non_solid_matched += 1;
+            }
+            m_min_gx = m_min_gx.min(gx);
+            m_min_gy = m_min_gy.min(gy);
+            m_max_gx = m_max_gx.max(gx);
+            m_max_gy = m_max_gy.max(gy);
+        }
+    }
+
+    if matched_count < 4 || non_solid_matched < 2 || matched_count * 100 < total_dirty * 25 {
+        return None;
+    }
+
+    // Trim outer matched tile rows/cols whose matched coverage is sparse.
+    while m_min_gy < m_max_gy {
+        let mut row_dirty = 0usize;
+        let mut row_match = 0usize;
+        for gx in m_min_gx..=m_max_gx {
+            if dirty_bit(dirty_mask, mask_row_bytes, gx, m_min_gy) {
+                row_dirty += 1;
+                if scratch.matched_tiles[m_min_gy * cols + gx] != 0 {
+                    row_match += 1;
+                }
+            }
+        }
+        if row_dirty > 0 && row_match * 100 < row_dirty * 40 {
+            m_min_gy += 1;
+        } else {
+            break;
+        }
+    }
+    while m_max_gy > m_min_gy {
+        let mut row_dirty = 0usize;
+        let mut row_match = 0usize;
+        for gx in m_min_gx..=m_max_gx {
+            if dirty_bit(dirty_mask, mask_row_bytes, gx, m_max_gy) {
+                row_dirty += 1;
+                if scratch.matched_tiles[m_max_gy * cols + gx] != 0 {
+                    row_match += 1;
+                }
+            }
+        }
+        if row_dirty > 0 && row_match * 100 < row_dirty * 40 {
+            m_max_gy -= 1;
+        } else {
+            break;
+        }
+    }
+    while m_min_gx < m_max_gx {
+        let mut col_dirty = 0usize;
+        let mut col_match = 0usize;
+        for gy in m_min_gy..=m_max_gy {
+            if dirty_bit(dirty_mask, mask_row_bytes, m_min_gx, gy) {
+                col_dirty += 1;
+                if scratch.matched_tiles[gy * cols + m_min_gx] != 0 {
+                    col_match += 1;
+                }
+            }
+        }
+        if col_dirty > 0 && col_match * 100 < col_dirty * 40 {
+            m_min_gx += 1;
+        } else {
+            break;
+        }
+    }
+    while m_max_gx > m_min_gx {
+        let mut col_dirty = 0usize;
+        let mut col_match = 0usize;
+        for gy in m_min_gy..=m_max_gy {
+            if dirty_bit(dirty_mask, mask_row_bytes, m_max_gx, gy) {
+                col_dirty += 1;
+                if scratch.matched_tiles[gy * cols + m_max_gx] != 0 {
+                    col_match += 1;
+                }
+            }
+        }
+        if col_dirty > 0 && col_match * 100 < col_dirty * 40 {
+            m_max_gx -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut dirty_in_bbox = 0usize;
+    let mut matched_in_bbox = 0usize;
+    for gy in m_min_gy..=m_max_gy {
+        for gx in m_min_gx..=m_max_gx {
+            if dirty_bit(dirty_mask, mask_row_bytes, gx, gy) {
+                dirty_in_bbox += 1;
+                if scratch.matched_tiles[gy * cols + gx] != 0 {
+                    matched_in_bbox += 1;
+                }
+            }
+        }
+    }
+
+    if dirty_in_bbox == 0 || matched_in_bbox < 4 || matched_in_bbox * 100 < dirty_in_bbox * 58 {
+        return None;
+    }
+
+    let coverage_pct = ((matched_in_bbox * 100) / dirty_in_bbox).min(100) as u8;
+
+    // Refine pixel bounds outward up to 63px per side to capture exact odd-aligned window edges,
+    // clamping strictly inside valid `(src, dst)` coordinates for both frames.
+    let min_valid_dx = dx.max(0) as usize;
+    let min_valid_dy = dy.max(0) as usize;
+    let max_valid_x1 = w.min((w as i32 + dx).max(0) as usize);
+    let max_valid_y1 = h.min((h as i32 + dy).max(0) as usize);
+
+    let mut x0 = (m_min_gx * 64).max(min_valid_dx);
+    let mut y0 = (m_min_gy * 64).max(min_valid_dy);
+    let mut x1 = ((m_max_gx + 1) * 64).min(max_valid_x1);
+    let mut y1 = ((m_max_gy + 1) * 64).min(max_valid_y1);
+
+    let x0_floor = x0.saturating_sub(63).max(min_valid_dx);
+    let y0_floor = y0.saturating_sub(63).max(min_valid_dy);
+    let x1_ceil = (x1 + 63).min(max_valid_x1);
+    let y1_ceil = (y1 + 63).min(max_valid_y1);
+
+    while y0 > y0_floor && row_matches_shifted(prev, curr, dx, dy, x0, x1, y0 - 1) {
+        y0 -= 1;
+    }
+    while y1 < y1_ceil && row_matches_shifted(prev, curr, dx, dy, x0, x1, y1) {
+        y1 += 1;
+    }
+    while x0 > x0_floor && col_matches_shifted(prev, curr, dx, dy, x0 - 1, y0, y1) {
+        x0 -= 1;
+    }
+    while x1 < x1_ceil && col_matches_shifted(prev, curr, dx, dy, x1, y0, y1) {
+        x1 += 1;
+    }
+
+    // Trim any outer border rows/cols that drifted onto non-matching pixels.
+    while y0 < y1 && !row_matches_shifted(prev, curr, dx, dy, x0, x1, y0) {
+        y0 += 1;
+    }
+    while y1 > y0 && !row_matches_shifted(prev, curr, dx, dy, x0, x1, y1 - 1) {
+        y1 -= 1;
+    }
+    while x0 < x1 && !col_matches_shifted(prev, curr, dx, dy, x0, y0, y1) {
+        x0 += 1;
+    }
+    while x1 > x0 && !col_matches_shifted(prev, curr, dx, dy, x1 - 1, y0, y1) {
+        x1 -= 1;
+    }
+
+    let rect_w = x1.saturating_sub(x0);
+    let rect_h = y1.saturating_sub(y0);
+    if rect_w < 64
+        || rect_h < 64
+        || rect_w > u16::MAX as usize
+        || rect_h > u16::MAX as usize
+        || x0 > u16::MAX as usize
+        || y0 > u16::MAX as usize
+    {
+        return None;
+    }
+    let src_x = x0 as i32 - dx;
+    let src_y = y0 as i32 - dy;
+    if src_x < 0 || src_y < 0 || src_x > u16::MAX as i32 || src_y > u16::MAX as i32 {
+        return None;
+    }
+
+    Some(Rect2dMoveMatch {
+        dx,
+        dy,
+        src_x: src_x as u16,
+        src_y: src_y as u16,
+        dst_x: x0 as u16,
+        dst_y: y0 as u16,
+        width: rect_w as u16,
+        height: rect_h as u16,
+        matched_tiles: matched_in_bbox.min(u16::MAX as usize) as u16,
+        coverage_pct,
+    })
+}
+
+/// Detects a dominant 2D rigid window translation `(dx, dy)` (including odd pixel offsets)
+/// inside the dirty tile bounding box using reusable epoch-tagged corner-hash scratch storage.
+///
+/// Checks `hint_delta` first for zero-search consecutive drag frames, then falls back to voting
+/// across translation-invariant local corner patches inside a centered `<=640x480` search window.
+pub fn detect_2d_rect_move(
+    prev: &TileView<'_>,
+    curr: &TileView<'_>,
+    dirty_mask: &[u8],
+    cols: usize,
+    rows: usize,
+    hint_delta: Option<(i32, i32)>,
+    scratch: &mut ScrollScratch,
+) -> Option<Rect2dMoveMatch> {
+    if prev.width != curr.width
+        || prev.height != curr.height
+        || prev.format != curr.format
+        || curr.width < 128
+        || curr.height < 128
+        || cols == 0
+        || rows == 0
+    {
+        return None;
+    }
+    let row_bytes = curr.width * 4;
+    if !view_has_bounds(prev, row_bytes) || !view_has_bounds(curr, row_bytes) {
+        return None;
+    }
+    let mask_row_bytes = cols.div_ceil(8);
+    if dirty_mask.len() < mask_row_bytes * rows {
+        return None;
+    }
+
+    let mut min_gx = cols;
+    let mut min_gy = rows;
+    let mut max_gx = 0usize;
+    let mut max_gy = 0usize;
+    let mut total_dirty = 0usize;
+
+    for gy in 0..rows {
+        for gx in 0..cols {
+            if dirty_bit(dirty_mask, mask_row_bytes, gx, gy) {
+                min_gx = min_gx.min(gx);
+                min_gy = min_gy.min(gy);
+                max_gx = max_gx.max(gx);
+                max_gy = max_gy.max(gy);
+                total_dirty += 1;
+            }
+        }
+    }
+    if total_dirty < 4 {
+        return None;
+    }
+    let bbox = (min_gx, min_gy, max_gx, max_gy);
+
+    // 1. Fast path: test previous frame's drag delta directly.
+    if let Some((hdx, hdy)) = hint_delta
+        && let Some(matched) = eval_candidate_delta(
+            prev,
+            curr,
+            dirty_mask,
+            cols,
+            rows,
+            bbox,
+            total_dirty,
+            hdx,
+            hdy,
+            scratch,
+        )
+    {
+        return Some(matched);
+    }
+
+    // 2. Centered <=640x480 corner-hash voting region across the dirty bounding box.
+    let bx0 = min_gx * 64;
+    let by0 = min_gy * 64;
+    let bx1 = ((max_gx + 1) * 64).min(curr.width);
+    let by1 = ((max_gy + 1) * 64).min(curr.height);
+    let bw = bx1.saturating_sub(bx0);
+    let bh = by1.saturating_sub(by0);
+    let cx0 = if bw > CORNER_MAX_DIM_W {
+        bx0 + (bw - CORNER_MAX_DIM_W) / 2
+    } else {
+        bx0
+    };
+    let cy0 = if bh > CORNER_MAX_DIM_H {
+        by0 + (bh - CORNER_MAX_DIM_H) / 2
+    } else {
+        by0
+    };
+    let cx1 = (cx0 + CORNER_MAX_DIM_W).min(bx1).min(curr.width.saturating_sub(3));
+    let cy1 = (cy0 + CORNER_MAX_DIM_H).min(by1).min(curr.height.saturating_sub(3));
+    let sx0 = cx0.max(3);
+    let sy0 = cy0.max(3);
+    if cx1 <= sx0 + 16 || cy1 <= sy0 + 16 {
+        return None;
+    }
+
+    let epoch = scratch.next_corner_epoch();
+    let mut inserted = 0usize;
+    'prev_scan: for y in sy0..cy1 {
+        let p_row = y * prev.stride;
+        let c_row = y * curr.stride;
+        for x in sx0..cx1 {
+            let po = p_row + x * 4;
+            let co = c_row + x * 4;
+            // Skip stationary background corners immediately.
+            if prev.data[po] == curr.data[co]
+                && prev.data[po + 1] == curr.data[co + 1]
+                && prev.data[po + 2] == curr.data[co + 2]
+            {
+                continue;
+            }
+            let g = rgb_grad(prev.data, prev.stride, x, y);
+            if g < CORNER_GRAD_THRESHOLD {
+                continue;
+            }
+            let h = patch_hash_5x5(prev.data, prev.stride, x, y);
+            let score = (u64::from(g) << 16) | (h & 0xFFFF);
+            if !is_local_max_corner(prev.data, prev.stride, x, y, score, sx0, sy0, cx1, cy1) {
+                continue;
+            }
+            let mut slot_idx = ((h ^ (h >> 32)) as usize) & CORNER_TABLE_MASK;
+            for _ in 0..16 {
+                let slot = scratch.corner_table[slot_idx];
+                if slot.epoch != epoch {
+                    scratch.corner_table[slot_idx] = CornerHashSlot {
+                        hash: h,
+                        epoch,
+                        x: x.min(u16::MAX as usize) as u16,
+                        y: y.min(u16::MAX as usize) as u16,
+                    };
+                    inserted += 1;
+                    break;
+                }
+                if slot.hash == h {
+                    break;
+                }
+                slot_idx = (slot_idx + 1) & CORNER_TABLE_MASK;
+            }
+            if inserted >= CORNER_MAX_INSERT {
+                break 'prev_scan;
+            }
+        }
+    }
+
+    if inserted < 2 {
+        return None;
+    }
+
+    // Vote on candidate (dx, dy) deltas from matching corners in `curr`.
+    let mut votes: [(i32, i32, u16); 32] = [(0, 0, 0); 32];
+    let mut vote_len = 0usize;
+    let mut curr_corners = 0usize;
+
+    'curr_scan: for y in sy0..cy1 {
+        let p_row = y * prev.stride;
+        let c_row = y * curr.stride;
+        for x in sx0..cx1 {
+            let po = p_row + x * 4;
+            let co = c_row + x * 4;
+            if prev.data[po] == curr.data[co]
+                && prev.data[po + 1] == curr.data[co + 1]
+                && prev.data[po + 2] == curr.data[co + 2]
+            {
+                continue;
+            }
+            let g = rgb_grad(curr.data, curr.stride, x, y);
+            if g < CORNER_GRAD_THRESHOLD {
+                continue;
+            }
+            let h = patch_hash_5x5(curr.data, curr.stride, x, y);
+            let score = (u64::from(g) << 16) | (h & 0xFFFF);
+            if !is_local_max_corner(curr.data, curr.stride, x, y, score, sx0, sy0, cx1, cy1) {
+                continue;
+            }
+            curr_corners += 1;
+            let mut slot_idx = ((h ^ (h >> 32)) as usize) & CORNER_TABLE_MASK;
+            for _ in 0..16 {
+                let slot = scratch.corner_table[slot_idx];
+                if slot.epoch != epoch {
+                    break;
+                }
+                if slot.hash == h {
+                    let dx = x as i32 - i32::from(slot.x);
+                    let dy = y as i32 - i32::from(slot.y);
+                    if dx != 0 || dy != 0 {
+                        if let Some(entry) = votes[..vote_len]
+                            .iter_mut()
+                            .find(|v| v.0 == dx && v.1 == dy)
+                        {
+                            entry.2 = entry.2.saturating_add(1);
+                        } else if vote_len < votes.len() {
+                            votes[vote_len] = (dx, dy, 1);
+                            vote_len += 1;
+                        } else if let Some(min_entry) =
+                            votes.iter_mut().min_by_key(|v| v.2)
+                            && min_entry.2 == 1
+                        {
+                            *min_entry = (dx, dy, 1);
+                        }
+                    }
+                    break;
+                }
+                slot_idx = (slot_idx + 1) & CORNER_TABLE_MASK;
+            }
+            if curr_corners >= CORNER_MAX_INSERT {
+                break 'curr_scan;
+            }
+        }
+    }
+
+    if vote_len == 0 {
+        return None;
+    }
+
+    // Sort top candidates descending by vote count and verify exact tile shifts.
+    votes[..vote_len].sort_unstable_by_key(|a| core::cmp::Reverse(a.2));
+    for &(dx, dy, cnt) in votes[..vote_len].iter().take(4) {
+        if cnt < 2 {
+            break;
+        }
+        if let Some(matched) = eval_candidate_delta(
+            prev,
+            curr,
+            dirty_mask,
+            cols,
+            rows,
+            bbox,
+            total_dirty,
+            dx,
+            dy,
+            scratch,
+        ) {
+            return Some(matched);
+        }
+    }
+    None
 }
 
 #[inline]
