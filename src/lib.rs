@@ -14,7 +14,10 @@ pub mod wasm;
 use core::fmt;
 
 pub use decoder::TileDecoder;
-pub use diff::{SampleMode, ScrollMoveMatch, detect_vertical_scroll, has_tile_changed};
+pub use diff::{
+    SampleMode, ScrollMoveMatch, ScrollScratch, detect_vertical_scroll,
+    detect_vertical_scroll_in_band, has_tile_changed,
+};
 pub use encoder::TileEncoder;
 
 pub const DEFAULT_TILE_DIM: usize = 64;
@@ -131,6 +134,17 @@ pub(crate) const fn unpack_rgba(px: u32) -> [u8; 4] {
     px.to_le_bytes()
 }
 
+/// Packs canonical `(r, g, b, a)` channels directly into the target memory `PixelFormat` (`u32` LE).
+#[inline(always)]
+pub(crate) const fn pack_target_px(r: u8, g: u8, b: u8, a: u8, format: PixelFormat) -> u32 {
+    match format {
+        PixelFormat::Rgba8 => u32::from_le_bytes([r, g, b, a]),
+        PixelFormat::Rgbx8 => u32::from_le_bytes([r, g, b, 0xFF]),
+        PixelFormat::Bgra8 => u32::from_le_bytes([b, g, r, a]),
+        PixelFormat::Bgrx8 => u32::from_le_bytes([b, g, r, 0xFF]),
+    }
+}
+
 #[inline(always)]
 pub(crate) const fn qoi_hash(r: u8, g: u8, b: u8, a: u8) -> usize {
     ((r as usize)
@@ -139,6 +153,24 @@ pub(crate) const fn qoi_hash(r: u8, g: u8, b: u8, a: u8) -> usize {
         .wrapping_add((b as usize).wrapping_mul(7))
         .wrapping_add((a as usize).wrapping_mul(11)))
         & 63
+}
+
+/// Returns the upper bound compressed byte count for an LZ4 raw block of `input_len` bytes.
+#[inline]
+pub fn lz4_max_compressed_size(input_len: usize) -> usize {
+    lz4_flex::block::get_maximum_output_size(input_len)
+}
+
+/// Compresses `input` as a safe pure-Rust LZ4 raw block into `output`, returning written bytes.
+#[inline]
+pub fn lz4_compress_block_into(input: &[u8], output: &mut [u8]) -> Option<usize> {
+    lz4_flex::block::compress_into(input, output).ok()
+}
+
+/// Decompresses a safe pure-Rust LZ4 raw block from `input` into `output`, returning written bytes.
+#[inline]
+pub fn lz4_decompress_block_into(input: &[u8], output: &mut [u8]) -> Result<usize, DecodeError> {
+    lz4_flex::block::decompress_into(input, output).map_err(|_| DecodeError::Lz4DecompressFailed)
 }
 
 #[cfg(test)]
@@ -1008,5 +1040,260 @@ mod tests {
             .unwrap_err(),
             DecodeError::InvalidPaletteIndex
         );
+    }
+
+    #[test]
+    fn test_single_pass_all_formats_modes_and_partial_solid() {
+        let mut enc = TileEncoder::new();
+        let mut dec = TileDecoder::new();
+        let formats = [
+            PixelFormat::Rgba8,
+            PixelFormat::Bgra8,
+            PixelFormat::Rgbx8,
+            PixelFormat::Bgrx8,
+        ];
+        let to_rgba = |fmt: PixelFormat, px: [u8; 4]| match fmt {
+            PixelFormat::Rgba8 => px,
+            PixelFormat::Rgbx8 => [px[0], px[1], px[2], 0xFF],
+            PixelFormat::Bgra8 => [px[2], px[1], px[0], px[3]],
+            PixelFormat::Bgrx8 => [px[2], px[1], px[0], 0xFF],
+        };
+        let from_rgba = |fmt: PixelFormat, rgba: [u8; 4]| match fmt {
+            PixelFormat::Rgba8 => rgba,
+            PixelFormat::Rgbx8 => [rgba[0], rgba[1], rgba[2], 0xFF],
+            PixelFormat::Bgra8 => [rgba[2], rgba[1], rgba[0], rgba[3]],
+            PixelFormat::Bgrx8 => [rgba[2], rgba[1], rgba[0], 0xFF],
+        };
+
+        // 1. Partial-solid tiles with mismatch at specific pixel indices.
+        for &diff_idx in &[1usize, 15, 64, 2049, 4095] {
+            let mut src = vec![0u8; 64 * 64 * 4];
+            for px in src.as_chunks_mut::<4>().0 {
+                *px = [10, 20, 30, 0x00];
+            }
+            src[diff_idx * 4..diff_idx * 4 + 4].copy_from_slice(&[200, 100, 50, 0x00]);
+            let mut wire = Vec::new();
+            enc.encode(
+                &TileView {
+                    data: &src,
+                    width: 64,
+                    height: 64,
+                    stride: 64 * 4,
+                    format: PixelFormat::Bgrx8,
+                },
+                &mut wire,
+            )
+            .unwrap();
+            let mut dst = vec![0u8; 64 * 64 * 4];
+            let info = dec
+                .decode(
+                    &wire,
+                    &mut TileMut {
+                        data: &mut dst,
+                        stride: 64 * 4,
+                        format: PixelFormat::Rgba8,
+                    },
+                )
+                .unwrap();
+            assert_eq!(info.mode, TileMode::BiLevel);
+            assert!(!info.has_alpha);
+            for (i, out_px) in dst.as_chunks::<4>().0.iter().enumerate() {
+                let expect = if i == diff_idx {
+                    [50, 100, 200, 0xFF]
+                } else {
+                    [30, 20, 10, 0xFF]
+                };
+                assert_eq!(*out_px, expect, "mismatch at pixel {i} (diff_idx={diff_idx})");
+            }
+        }
+
+        // 2. Odd & aligned dims across all 4 input x 4 output formats for BiLevel/Palette4/16/256/QOI.
+        for &(w, h) in &[(1usize, 1usize), (13, 29), (17, 17), (64, 56), (64, 64)] {
+            for &pal_size in &[2usize, 3, 4, 7, 16, 48, 320] {
+                let stride = (w + 5) * 4;
+                let mut src = vec![0u8; stride * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        let v = (y * 17 + x * 31) % pal_size;
+                        let off = y * stride + x * 4;
+                        src[off] = ((v * 13 + 7) & 0xFF) as u8;
+                        src[off + 1] = ((v * 29 + 3) & 0xFF) as u8;
+                        src[off + 2] = ((v * 53 + 11) & 0xFF) as u8;
+                        src[off + 3] = if pal_size == 48 && (x + y) % 5 == 0 {
+                            128
+                        } else {
+                            255
+                        };
+                    }
+                }
+                for &in_fmt in &formats {
+                    let mut wire = Vec::new();
+                    enc.encode(
+                        &TileView {
+                            data: &src,
+                            width: w,
+                            height: h,
+                            stride,
+                            format: in_fmt,
+                        },
+                        &mut wire,
+                    )
+                    .unwrap();
+                    for &out_fmt in &formats {
+                        let dst_stride = (w + 3) * 4;
+                        let mut dst = vec![0xAAu8; dst_stride * h];
+                        dec.decode(
+                            &wire,
+                            &mut TileMut {
+                                data: &mut dst,
+                                stride: dst_stride,
+                                format: out_fmt,
+                            },
+                        )
+                        .unwrap();
+                        for y in 0..h {
+                            for x in 0..w {
+                                let s_off = y * stride + x * 4;
+                                let d_off = y * dst_stride + x * 4;
+                                let raw = [src[s_off], src[s_off + 1], src[s_off + 2], src[s_off + 3]];
+                                let expect = from_rgba(out_fmt, to_rgba(in_fmt, raw));
+                                assert_eq!(
+                                    &dst[d_off..d_off + 4],
+                                    &expect,
+                                    "w={w} h={h} pal={pal_size} in={in_fmt:?} out={out_fmt:?} ({x},{y})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_palette_trailing_padding_bits_ignored_and_oob_rejected() {
+        let mut dec = TileDecoder::new();
+        // 17x17 = 289 pixels; Palette4 has 1 unused pixel slot in the final byte (bits 2..8).
+        let mut p4 = vec![(TileMode::Palette4 as u8) << 3, 16, 16, 2]; // pal_len = 3
+        p4.extend_from_slice(&[10, 0, 0, 0, 20, 0, 0, 0, 30]);
+        let idx_bytes = (17usize * 17).div_ceil(4);
+        p4.resize(p4.len() + idx_bytes, 0x00);
+        *p4.last_mut().unwrap() = 0xFC; // active slot 0 = 0 (valid), unused high slots = 3 (ignored)
+        let mut dst = vec![0u8; 17 * 17 * 4];
+        assert!(
+            dec.decode(
+                &p4,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 17 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .is_ok()
+        );
+        // Now make active slot 0 invalid (index 3 >= pal_len 3).
+        *p4.last_mut().unwrap() = 0x03;
+        assert_eq!(
+            dec.decode(
+                &p4,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 17 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap_err(),
+            DecodeError::InvalidPaletteIndex
+        );
+
+        // 17x17 Palette16: odd pixel count, unused high nibble in last byte must be ignored.
+        let mut p16 = vec![(TileMode::Palette16 as u8) << 3, 16, 16, 5]; // pal_len = 6
+        p16.extend_from_slice(&[0u8; 6 * 3]);
+        let idx16_bytes = (17usize * 17).div_ceil(2);
+        p16.resize(p16.len() + idx16_bytes, 0x00);
+        *p16.last_mut().unwrap() = 0xF0; // low nibble 0 valid, high nibble 15 unused
+        assert!(
+            dec.decode(
+                &p16,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 17 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .is_ok()
+        );
+        // Out-of-bounds low nibble on final byte must fail.
+        *p16.last_mut().unwrap() = 0x06;
+        assert_eq!(
+            dec.decode(
+                &p16,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 17 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap_err(),
+            DecodeError::InvalidPaletteIndex
+        );
+    }
+
+    #[test]
+    fn test_sub_band_scroll_detects_split_pane_ide_with_static_sidebar() {
+        let w = 1280usize;
+        let h = 720usize;
+        let stride = w * 4;
+        let mut prev = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                if x < 256 {
+                    // Static left sidebar tree (changes differently / stays fixed across frames).
+                    prev[off] = ((x * 3 + y * 5) & 0xFF) as u8;
+                    prev[off + 1] = 40;
+                    prev[off + 2] = 60;
+                    prev[off + 3] = 255;
+                } else {
+                    // Code editor pane with varied per-line row signatures.
+                    prev[off] = ((y * 17 + (x & 31)) & 0xFF) as u8;
+                    prev[off + 1] = ((y * 31 + x) & 0xFF) as u8;
+                    prev[off + 2] = ((y * 7) & 0xFF) as u8;
+                    prev[off + 3] = 255;
+                }
+            }
+        }
+        let mut curr = prev.clone();
+        let dy = 48usize;
+        for y in 0..(h - dy) {
+            let dst_off = y * stride + 256 * 4;
+            let src_off = (y + dy) * stride + 256 * 4;
+            curr[dst_off..dst_off + (w - 256) * 4]
+                .copy_from_slice(&prev[src_off..src_off + (w - 256) * 4]);
+        }
+        let pv = TileView {
+            data: &prev,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let cv = TileView {
+            data: &curr,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let mut scratch = ScrollScratch::new();
+        let mv = detect_vertical_scroll_in_band(&pv, &cv, 256, w - 256, 160, &mut scratch)
+            .expect("sub-band scroll should detect editor pane shift");
+        assert_eq!(mv.dy, -(dy as i32));
+        assert_eq!(mv.src_y, dy as u16);
+        assert_eq!(mv.dst_y, 0);
+        assert_eq!(mv.height, (h - dy) as u16);
+
+        // Static sidebar band must NOT report any scroll.
+        assert!(detect_vertical_scroll_in_band(&pv, &cv, 0, 256, 160, &mut scratch).is_none());
     }
 }

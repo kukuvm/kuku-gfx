@@ -202,7 +202,7 @@ impl TileEncoder {
             out.extend_from_slice(&rgba[..channels]);
         }
 
-        let packed_len = match mode {
+        let (raw_indices, packed_len) = match mode {
             TileMode::BiLevel => {
                 let mut wp = 0usize;
                 let (chunks, rem) = self.indices[..count].as_chunks::<8>();
@@ -225,7 +225,7 @@ impl TileEncoder {
                     self.work_buf[wp] = byte;
                     wp += 1;
                 }
-                wp
+                (&self.work_buf[..wp], wp)
             }
             TileMode::Palette4 => {
                 let mut wp = 0usize;
@@ -245,7 +245,7 @@ impl TileEncoder {
                     self.work_buf[wp] = byte;
                     wp += 1;
                 }
-                wp
+                (&self.work_buf[..wp], wp)
             }
             TileMode::Palette16 => {
                 let mut wp = 0usize;
@@ -258,16 +258,12 @@ impl TileEncoder {
                     self.work_buf[wp] = rem[0] & 0x0F;
                     wp += 1;
                 }
-                wp
+                (&self.work_buf[..wp], wp)
             }
-            TileMode::Palette256 => {
-                self.work_buf[..count].copy_from_slice(&self.indices[..count]);
-                count
-            }
+            TileMode::Palette256 => (&self.indices[..count], count),
             _ => unreachable!(),
         };
 
-        let raw_indices = &self.work_buf[..packed_len];
         if packed_len >= 24
             && let Ok(comp_len) = compress_into(raw_indices, &mut self.lz4_buf)
             && comp_len + MIN_LZ4_SAVINGS <= packed_len
@@ -456,17 +452,53 @@ impl TileEncoder {
     }
 }
 
-/// Scalar cross-format normalization + alpha probe + solid-tile detection.
+/// Scalar cross-format normalization + read-only solid fast probe + alpha probe.
 /// Assumes `tile` dimensions and buffer bounds have already been validated and `dst.len() >= tile.width * tile.height`.
 #[cfg_attr(feature = "simd", allow(dead_code))]
 pub(crate) fn normalize_and_probe_scalar(tile: &TileView<'_>, dst: &mut [u32]) -> (bool, bool, u32) {
-    let mut alpha_mask = 0xFFu8;
-    let mut dst_idx = 0usize;
-    let mut first_px = 0u32;
-    let mut is_solid = true;
+    let w = tile.width;
+    let first_raw = &tile.data[..4];
+    let (fr, fg, fb, fa) = match tile.format {
+        PixelFormat::Rgba8 => (first_raw[0], first_raw[1], first_raw[2], first_raw[3]),
+        PixelFormat::Bgra8 => (first_raw[2], first_raw[1], first_raw[0], first_raw[3]),
+        PixelFormat::Rgbx8 => (first_raw[0], first_raw[1], first_raw[2], 0xFF),
+        PixelFormat::Bgrx8 => (first_raw[2], first_raw[1], first_raw[0], 0xFF),
+    };
+    let first_px = pack_rgba(fr, fg, fb, fa);
+    let force_opaque = matches!(tile.format, PixelFormat::Rgbx8 | PixelFormat::Bgrx8);
+    let raw_match = [first_raw[0], first_raw[1], first_raw[2], first_raw[3]];
 
-    for y in 0..tile.height {
-        let row = &tile.data[y * tile.stride..y * tile.stride + tile.width * 4];
+    // Read-only solid pre-probe: avoids writing `norm_pixels` for uniform tiles (40%+ of desktop).
+    let mut first_diff_row: Option<usize> = None;
+    'probe: for y in 0..tile.height {
+        let row = &tile.data[y * tile.stride..y * tile.stride + w * 4];
+        if force_opaque {
+            for chunk in row.as_chunks::<4>().0 {
+                if chunk[0] != raw_match[0] || chunk[1] != raw_match[1] || chunk[2] != raw_match[2]
+                {
+                    first_diff_row = Some(y);
+                    break 'probe;
+                }
+            }
+        } else {
+            for chunk in row.as_chunks::<4>().0 {
+                if *chunk != raw_match {
+                    first_diff_row = Some(y);
+                    break 'probe;
+                }
+            }
+        }
+    }
+
+    let Some(y_diff) = first_diff_row else {
+        return (fa != 0xFF, true, first_px);
+    };
+
+    dst[..y_diff * w].fill(first_px);
+    let mut alpha_mask = fa;
+    let mut dst_idx = y_diff * w;
+    for y in y_diff..tile.height {
+        let row = &tile.data[y * tile.stride..y * tile.stride + w * 4];
         for chunk in row.as_chunks::<4>().0 {
             let (r, g, b, a) = match tile.format {
                 PixelFormat::Rgba8 => (chunk[0], chunk[1], chunk[2], chunk[3]),
@@ -475,15 +507,9 @@ pub(crate) fn normalize_and_probe_scalar(tile: &TileView<'_>, dst: &mut [u32]) -
                 PixelFormat::Bgrx8 => (chunk[2], chunk[1], chunk[0], 0xFF),
             };
             alpha_mask &= a;
-            let px = pack_rgba(r, g, b, a);
-            if dst_idx == 0 {
-                first_px = px;
-            } else if px != first_px {
-                is_solid = false;
-            }
-            dst[dst_idx] = px;
+            dst[dst_idx] = pack_rgba(r, g, b, a);
             dst_idx += 1;
         }
     }
-    (alpha_mask != 0xFF, is_solid, first_px)
+    (alpha_mask != 0xFF, false, first_px)
 }

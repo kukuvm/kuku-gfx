@@ -37,3 +37,10 @@
 - Hash: `(r * 3 + g * 5 + b * 7 + a * 11) & 63`.
 - Only `DIFF` (`0b01xxxxxx`), `LUMA` (`0b10xxxxxx` + 1B), `RGB` (`0xFE` + 3B), and `RGBA` (`0xFF` + 4B) update `index[hash]`. `RUN` (`0b11xxxxxx`, `1..=62`) and `INDEX` (`0b00xxxxxx`) do not write back.
 - When `HAS_ALPHA == 0`, valid streams never reference an uninitialized `0x00000000` index slot (`a == 0`); decoders must reject any `INDEX` hit with `a != 0xFF` as `CorruptQoiStream`.
+
+## 4. Reference Implementation & SIMD Invariants
+
+- **Single-Pass Target-Format Decoding**: Decoders pre-pack palette LUT entries into the caller's target `PixelFormat` (`Rgba8`/`Rgbx8` or `Bgra8`/`Bgrx8`) and write directly row-by-row into `TileMut` according to `dst.stride` without an intermediate full-tile pixel buffer.
+- **Read-Only Solid Pre-Probe**: Encoders may perform a read-only equality scan before populating normalized scratch memory so uniform `Solid` tiles avoid scratch writes.
+- **SIMD Register-LUT Dispatch (`--features simd`)**: Optional `core::arch` acceleration provides runtime `AVX2` (with `SSSE3` fallback) on `x86_64`, `NEON` on `aarch64`, and compile-time `simd128` on `wasm32` (requires `-C target-feature=+simd128`).
+- **Sub-Band Vertical Scroll Detection**: `detect_vertical_scroll_in_band` restricts row hashing and matching to a caller-supplied horizontal column band with a reusable `ScrollScratch`, allowing split-pane windows with stationary sidebars to emit localized vertical scroll moves.

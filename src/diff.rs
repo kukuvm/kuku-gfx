@@ -65,27 +65,65 @@ fn hash_row_fnv1a(row: &[u8]) -> u64 {
     h
 }
 
-/// Detects a dominant vertical scroll shift between `prev` and `curr` using zero heap allocation.
+/// Reusable scratch buffers for zero-allocation vertical scroll detection across frames.
+pub struct ScrollScratch {
+    prev_hashes: alloc::vec::Vec<u64>,
+    curr_hashes: alloc::vec::Vec<u64>,
+}
+
+impl Default for ScrollScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScrollScratch {
+    pub fn new() -> Self {
+        Self {
+            prev_hashes: alloc::vec::Vec::new(),
+            curr_hashes: alloc::vec::Vec::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.prev_hashes.clear();
+        self.curr_hashes.clear();
+    }
+}
+
+/// Detects a dominant vertical scroll shift between `prev` and `curr` inside horizontal band
+/// `[x0 .. x0 + band_width)` using reusable `scratch` memory (zero per-frame stack memset).
 ///
-/// Requires `|dy| >= 8`, non-trivial vertical row variance (rejecting solid/blank desktops), and
-/// at least `65%` matching row hashes across the overlapping vertical region.
-pub fn detect_vertical_scroll(
+/// Requires `|dy| >= 8`, non-trivial vertical row variance (at least 4 distinct row hashes in the
+/// matched overlap to reject uniform/striped static regions), and at least `65%` matching row hashes.
+pub fn detect_vertical_scroll_in_band(
     prev: &TileView<'_>,
     curr: &TileView<'_>,
+    x0: usize,
+    band_width: usize,
     max_shift_px: usize,
+    scratch: &mut ScrollScratch,
 ) -> Option<ScrollMoveMatch> {
     if prev.width != curr.width
         || prev.height != curr.height
         || prev.format != curr.format
         || curr.width == 0
+        || band_width == 0
+        || x0 >= curr.width
         || curr.height < MIN_SCROLL_SHIFT_PX * 3
     {
         return None;
     }
-    let row_bytes = curr.width * 4;
-    if !view_has_bounds(prev, row_bytes) || !view_has_bounds(curr, row_bytes) {
+    let clamped_w = band_width.min(curr.width - x0);
+    if clamped_w == 0 {
         return None;
     }
+    let full_row_bytes = curr.width * 4;
+    if !view_has_bounds(prev, full_row_bytes) || !view_has_bounds(curr, full_row_bytes) {
+        return None;
+    }
+    let x_byte_off = x0 * 4;
+    let band_row_bytes = clamped_w * 4;
     let h = curr.height.min(u16::MAX as usize);
     let y_step = if h > MAX_SCROLL_HASH_ROWS { 2 } else { 1 };
     let n = h.div_ceil(y_step).min(MAX_SCROLL_HASH_ROWS);
@@ -93,20 +131,29 @@ pub fn detect_vertical_scroll(
         return None;
     }
 
-    let mut prev_hashes = [0u64; MAX_SCROLL_HASH_ROWS];
-    let mut curr_hashes = [0u64; MAX_SCROLL_HASH_ROWS];
+    if scratch.prev_hashes.len() < n {
+        scratch.prev_hashes.resize(n, 0);
+    }
+    if scratch.curr_hashes.len() < n {
+        scratch.curr_hashes.resize(n, 0);
+    }
+    let prev_hashes = &mut scratch.prev_hashes[..n];
+    let curr_hashes = &mut scratch.curr_hashes[..n];
+
     let mut unique_prev = 0usize;
-    let first_h = hash_row_fnv1a(&prev.data[..row_bytes]);
+    let first_h = hash_row_fnv1a(&prev.data[x_byte_off..x_byte_off + band_row_bytes]);
     let mut second_h = first_h;
     let mut changed_rows = 0usize;
 
-    for (idx, p_slot) in prev_hashes.iter_mut().take(n).enumerate() {
+    for idx in 0..n {
         let y = idx * y_step;
-        let p_row = &prev.data[y * prev.stride..y * prev.stride + row_bytes];
-        let c_row = &curr.data[y * curr.stride..y * curr.stride + row_bytes];
+        let p_off = y * prev.stride + x_byte_off;
+        let c_off = y * curr.stride + x_byte_off;
+        let p_row = &prev.data[p_off..p_off + band_row_bytes];
+        let c_row = &curr.data[c_off..c_off + band_row_bytes];
         let ph = hash_row_fnv1a(p_row);
         let ch = hash_row_fnv1a(c_row);
-        *p_slot = ph;
+        prev_hashes[idx] = ph;
         curr_hashes[idx] = ch;
         if ph != ch {
             changed_rows += 1;
@@ -119,8 +166,8 @@ pub fn detect_vertical_scroll(
         }
     }
 
-    // Reject solid/uniform screens and identical frames immediately.
-    if unique_prev < 2 || changed_rows < (n / 8).max(2) {
+    // Reject solid/uniform regions and identical frames immediately.
+    if unique_prev < 3 || changed_rows < (n / 8).max(2) {
         return None;
     }
 
@@ -199,6 +246,30 @@ pub fn detect_vertical_scroll(
         return None;
     }
 
+    // Require at least 4 distinct row hashes inside the matched overlap to reject blank/striped bands.
+    let abs_s = best_shift.unsigned_abs();
+    let overlap = n - abs_s;
+    let mut seen = [0u64; 4];
+    let mut seen_len = 0usize;
+    let start_py = if best_shift > 0 { 0 } else { abs_s };
+    for (py, &ph) in prev_hashes.iter().enumerate().skip(start_py).take(overlap) {
+        let cy = if best_shift > 0 {
+            py + abs_s
+        } else {
+            py - abs_s
+        };
+        if ph == curr_hashes[cy] && !seen[..seen_len].contains(&ph) {
+            seen[seen_len] = ph;
+            seen_len += 1;
+            if seen_len >= 4 {
+                break;
+            }
+        }
+    }
+    if seen_len < 4 {
+        return None;
+    }
+
     let dy = (best_shift as i32) * (y_step as i32);
     let abs_dy = dy.unsigned_abs() as usize;
     if abs_dy >= h {
@@ -216,6 +287,19 @@ pub fn detect_vertical_scroll(
         dst_y,
         height: copy_h,
     })
+}
+
+/// Detects a dominant vertical scroll shift across the full width between `prev` and `curr`.
+///
+/// Requires `|dy| >= 8`, non-trivial vertical row variance (rejecting solid/blank desktops), and
+/// at least `65%` matching row hashes across the overlapping vertical region.
+pub fn detect_vertical_scroll(
+    prev: &TileView<'_>,
+    curr: &TileView<'_>,
+    max_shift_px: usize,
+) -> Option<ScrollMoveMatch> {
+    let mut scratch = ScrollScratch::new();
+    detect_vertical_scroll_in_band(prev, curr, 0, curr.width, max_shift_px, &mut scratch)
 }
 
 #[inline]

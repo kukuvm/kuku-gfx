@@ -2,8 +2,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use kuku_gfx::{
-    detect_vertical_scroll, has_tile_changed, PixelFormat, SampleMode, TileDecoder, TileEncoder,
-    TileMut, TileView,
+    PixelFormat, SampleMode, ScrollScratch, TileDecoder, TileEncoder, TileMut, TileView,
+    detect_vertical_scroll, detect_vertical_scroll_in_band, has_tile_changed,
 };
 
 const DIM: usize = 64;
@@ -280,4 +280,55 @@ fn main() {
     }
     let sc_ms = (t_sc.elapsed().as_secs_f64() * 1000.0) / scroll_iters as f64;
     println!("detect_vertical_scroll | 640x360 dy=-32px => {sc_ms:.3} ms/frame");
+
+    // Sub-band scroll detection benchmark (split-pane 1280x720 with 256px static sidebar)
+    let iw = 1280usize;
+    let ih = 720usize;
+    let istride = iw * 4;
+    let mut iprev = vec![0u8; istride * ih];
+    for y in 0..ih {
+        for x in 0..iw {
+            let off = y * istride + x * 4;
+            iprev[off] = ((y * 17 + x) & 0xFF) as u8;
+            iprev[off + 1] = ((y * 31 + x * 3) & 0xFF) as u8;
+            iprev[off + 2] = ((y * 7) & 0xFF) as u8;
+            iprev[off + 3] = 255;
+        }
+    }
+    let mut icurr = iprev.clone();
+    let idy = 48usize;
+    for y in 0..(ih - idy) {
+        let d_off = y * istride + 256 * 4;
+        let s_off = (y + idy) * istride + 256 * 4;
+        icurr[d_off..d_off + (iw - 256) * 4]
+            .copy_from_slice(&iprev[s_off..s_off + (iw - 256) * 4]);
+    }
+    let ipv = TileView {
+        data: &iprev,
+        width: iw,
+        height: ih,
+        stride: istride,
+        format: PixelFormat::Rgba8,
+    };
+    let icv = TileView {
+        data: &icurr,
+        width: iw,
+        height: ih,
+        stride: istride,
+        format: PixelFormat::Rgba8,
+    };
+    let mut scratch = ScrollScratch::new();
+    let t_sb = Instant::now();
+    for _ in 0..scroll_iters {
+        black_box(detect_vertical_scroll_in_band(
+            &ipv,
+            &icv,
+            256,
+            iw - 256,
+            160,
+            &mut scratch,
+        ));
+    }
+    let sb_ms = (t_sb.elapsed().as_secs_f64() * 1000.0) / scroll_iters as f64;
+    println!("detect_scroll_in_band  | 1280x720 [256..1280] dy=-48px => {sb_ms:.3} ms/frame");
 }
