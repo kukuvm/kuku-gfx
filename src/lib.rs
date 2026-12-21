@@ -1619,6 +1619,124 @@ mod tests {
     }
 
     #[test]
+    fn test_detect_2d_rect_move_fast_vertical_shake_and_disjoint_background_widget() {
+        let w = 2560usize;
+        let h = 1440usize;
+        let stride = w * 4;
+        let render_scene = |wx: usize, wy: usize, chart_phase: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; stride * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let o = y * stride + x * 4;
+                    buf[o] = 32;
+                    buf[o + 1] = 74;
+                    buf[o + 2] = 152;
+                    buf[o + 3] = 255;
+                }
+            }
+            // Disjoint small animated background widget ~450px left of the dragged window.
+            for y in 760..896 {
+                for x in 80..208 {
+                    let o = y * stride + x * 4;
+                    buf[o] = ((x + chart_phase * 23) % 256) as u8;
+                    buf[o + 1] = ((y + chart_phase * 41) % 256) as u8;
+                    buf[o + 2] = 180;
+                }
+            }
+            // Dragged 1280x860 window with blank interior and high-contrast titlebar/sidebar.
+            let ww = 1280usize;
+            let wh = 860usize;
+            for y in wy..wy + wh {
+                for x in wx..wx + ww {
+                    let o = y * stride + x * 4;
+                    buf[o] = 250;
+                    buf[o + 1] = 250;
+                    buf[o + 2] = 252;
+                    buf[o + 3] = 255;
+                }
+            }
+            for y in wy..wy + 48 {
+                for x in wx..wx + ww {
+                    let o = y * stride + x * 4;
+                    buf[o] = 228;
+                    buf[o + 1] = 232;
+                    buf[o + 2] = 240;
+                }
+            }
+            for i in 0..10usize {
+                let ix = wx + 24 + i * 24;
+                let iy = wy + 12;
+                for y in iy..iy + 16 {
+                    for x in ix..ix + 12 {
+                        let o = y * stride + x * 4;
+                        buf[o] = (20 + i * 21) as u8;
+                        buf[o + 1] = (190 - i * 13) as u8;
+                        buf[o + 2] = (50 + i * 19) as u8;
+                    }
+                }
+                let rx = wx + ww - 260 + i * 22;
+                for y in iy..iy + 14 {
+                    for x in rx..rx + 10 {
+                        let o = y * stride + x * 4;
+                        buf[o] = (210 - i * 17) as u8;
+                        buf[o + 1] = (45 + i * 19) as u8;
+                        buf[o + 2] = (110 + i * 11) as u8;
+                    }
+                }
+            }
+            for i in 0..8usize {
+                let ix = wx + 26 + (i % 2) * 48;
+                let iy = wy + 240 + i * 58;
+                for y in iy..iy + 18 {
+                    for x in ix..ix + 18 {
+                        let o = y * stride + x * 4;
+                        buf[o] = (40 + i * 25) as u8;
+                        buf[o + 1] = (90 + i * 17) as u8;
+                        buf[o + 2] = (230 - i * 21) as u8;
+                    }
+                }
+            }
+            buf
+        };
+
+        let frame_a = render_scene(700, 220, 0);
+        let frame_b = render_scene(700, 395, 1); // violent dy = +175px with disjoint widget
+        let frame_c = render_scene(700, 230, 2); // violent dy = -165px reversal
+        let mut scratch = ScrollScratch::default();
+
+        let (mask_ab, cols, rows) = build_dirty_mask(&frame_a, &frame_b, w, h);
+        let pv_a = TileView {
+            data: &frame_a,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let cv_b = TileView {
+            data: &frame_b,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let mv_down = detect_2d_rect_move(&pv_a, &cv_b, &mask_ab, cols, rows, None, &mut scratch)
+            .expect("cluster-locked anchors + ±96px halo must catch +175px vertical shake");
+        assert_eq!((mv_down.dx, mv_down.dy), (0, 175));
+
+        let (mask_bc, _, _) = build_dirty_mask(&frame_b, &frame_c, w, h);
+        let cv_c = TileView {
+            data: &frame_c,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Rgba8,
+        };
+        let mv_up = detect_2d_rect_move(&cv_b, &cv_c, &mask_bc, cols, rows, None, &mut scratch)
+            .expect("cluster-locked anchors + ±96px halo must catch -165px vertical shake");
+        assert_eq!((mv_up.dx, mv_up.dy), (0, -165));
+    }
+
+    #[test]
     fn test_vertical_scroll_trims_static_browser_toolbar_and_taskbar() {
         let w = 1280usize;
         let h = 720usize;

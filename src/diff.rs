@@ -61,6 +61,7 @@ const CORNER_TABLE_MASK: usize = CORNER_TABLE_SIZE - 1;
 const CORNER_MAX_INSERT: usize = 512;
 const CORNER_MAX_DIM_W: usize = 640;
 const CORNER_MAX_DIM_H: usize = 480;
+const CORNER_CURR_HALO_PX: usize = 96;
 const CORNER_GRAD_THRESHOLD: u32 = 24;
 const CORNER_RADIUS: usize = 7;
 
@@ -892,6 +893,93 @@ fn eval_candidate_delta(
     })
 }
 
+/// Finds the dominant connected dirty cluster bbox when unrelated small animations
+/// (e.g. a background chart or taskbar clock) sit across a >= 2-tile (>= 128px) gap
+/// from the main dragged window, keeping anchor placement locked onto the window.
+fn dominant_dirty_cluster_bbox(
+    dirty_mask: &[u8],
+    mask_row_bytes: usize,
+    bbox: (usize, usize, usize, usize),
+    total_dirty: usize,
+) -> (usize, usize, usize, usize) {
+    let (min_gx, min_gy, max_gx, max_gy) = bbox;
+    let span_x = max_gx - min_gx + 1;
+    let span_y = max_gy - min_gy + 1;
+    if span_x > 256 || span_y > 256 || total_dirty < 8 {
+        return bbox;
+    }
+
+    let mut col_counts = [0u16; 256];
+    let mut row_counts = [0u16; 256];
+    for gy in min_gy..=max_gy {
+        let mut rcnt = 0u16;
+        for gx in min_gx..=max_gx {
+            if dirty_bit(dirty_mask, mask_row_bytes, gx, gy) {
+                col_counts[gx - min_gx] = col_counts[gx - min_gx].saturating_add(1);
+                rcnt = rcnt.saturating_add(1);
+            }
+        }
+        row_counts[gy - min_gy] = rcnt;
+    }
+
+    let find_dominant_run = |counts: &[u16], base: usize, total: usize| -> Option<(usize, usize)> {
+        let mut best_start = 0usize;
+        let mut best_end = 0usize;
+        let mut best_sum = 0usize;
+        let mut in_run = false;
+        let mut run_start = 0usize;
+        let mut run_last = 0usize;
+        let mut run_sum = 0usize;
+        let mut zero_gap = 0usize;
+
+        for (i, &c) in counts.iter().enumerate() {
+            if c > 0 {
+                if !in_run {
+                    in_run = true;
+                    run_start = i;
+                    run_sum = 0;
+                }
+                run_last = i;
+                run_sum += usize::from(c);
+                zero_gap = 0;
+            } else if in_run {
+                zero_gap += 1;
+                if zero_gap >= 2 {
+                    if run_sum > best_sum {
+                        best_start = run_start;
+                        best_end = run_last;
+                        best_sum = run_sum;
+                    }
+                    in_run = false;
+                    zero_gap = 0;
+                }
+            }
+        }
+        if in_run && run_sum > best_sum {
+            best_start = run_start;
+            best_end = run_last;
+            best_sum = run_sum;
+        }
+        if best_end > best_start && best_sum * 100 >= total * 75 {
+            Some((base + best_start, base + best_end))
+        } else {
+            None
+        }
+    };
+
+    let (mut cx0, mut cx1) = (min_gx, max_gx);
+    let (mut cy0, mut cy1) = (min_gy, max_gy);
+    if let Some((x0, x1)) = find_dominant_run(&col_counts[..span_x], min_gx, total_dirty) {
+        cx0 = x0;
+        cx1 = x1;
+    }
+    if let Some((y0, y1)) = find_dominant_run(&row_counts[..span_y], min_gy, total_dirty) {
+        cy0 = y0;
+        cy1 = y1;
+    }
+    (cx0, cy0, cx1, cy1)
+}
+
 /// Detects a dominant 2D rigid window translation `(dx, dy)` (including odd pixel offsets)
 /// inside the dirty tile bounding box using reusable epoch-tagged corner-hash scratch storage.
 ///
@@ -947,12 +1035,14 @@ pub fn detect_2d_rect_move(
     }
     let bbox = (min_gx, min_gy, max_gx, max_gy);
 
-    // 1. Fast path: test previous frame's drag delta, its shake reversal, and half-step directly.
+    // 1. Fast path: test previous frame's drag delta, shake reversal, half-step, and double-step directly.
     if let Some((hdx, hdy)) = hint_delta {
         let probes = [
             (hdx, hdy),
             (hdx.saturating_neg(), hdy.saturating_neg()),
             (hdx / 2, hdy / 2),
+            (hdx.saturating_neg() / 2, hdy.saturating_neg() / 2),
+            (hdx.saturating_mul(2), hdy.saturating_mul(2)),
         ];
         for (pi, &(px, py)) in probes.iter().enumerate() {
             if px == 0 && py == 0 {
@@ -979,9 +1069,9 @@ pub fn detect_2d_rect_move(
     }
 
     // 2. Multi-anchor corner-hash voting inside <= 640x480 total pixel budget.
-    // Small dirty boxes scan a single region; large 2K/4K windows split the budget across
-    // top-left titlebar, top-right caption buttons, left sidebar, and center interior so
-    // blank white/dark card centers never miss window-perimeter corners during fast drags.
+    // Anchor positions lock onto the dominant dirty cluster so disjoint background animations
+    // cannot pull anchors off the dragged window, while `curr` scans expand by a ±96px halo
+    // clamped to the full dirty bbox to catch rapid vertical shakes (>128px/frame).
     let bx0 = min_gx * 64;
     let by0 = min_gy * 64;
     let bx1 = ((max_gx + 1) * 64).min(curr.width);
@@ -995,45 +1085,60 @@ pub fn detect_2d_rect_move(
     if rx1 <= rx0 + 16 || ry1 <= ry0 + 16 {
         return None;
     }
-    let bw = rx1 - rx0;
-    let bh = ry1 - ry0;
+
+    let (cgx0, cgy0, cgx1, cgy1) =
+        dominant_dirty_cluster_bbox(dirty_mask, mask_row_bytes, bbox, total_dirty);
+    let arx0 = (cgx0 * 64).max(rx0);
+    let ary0 = (cgy0 * 64).max(ry0);
+    let arx1 = ((cgx1 + 1) * 64).min(rx1);
+    let ary1 = ((cgy1 + 1) * 64).min(ry1);
+    let (arx0, ary0, arx1, ary1) = if arx1 > arx0 + 16 && ary1 > ary0 + 16 {
+        (arx0, ary0, arx1, ary1)
+    } else {
+        (rx0, ry0, rx1, ry1)
+    };
+    let abw = arx1 - arx0;
+    let abh = ary1 - ary0;
 
     let mut anchors: [(usize, usize, usize, usize); 4] = [(0, 0, 0, 0); 4];
     let mut anchor_count = 0usize;
     let mut push_anchor = |x0: usize, y0: usize, x1: usize, y1: usize| {
-        let ax0 = x0.max(rx0);
-        let ay0 = y0.max(ry0);
-        let ax1 = x1.min(rx1);
-        let ay1 = y1.min(ry1);
+        let ax0 = x0.max(arx0);
+        let ay0 = y0.max(ary0);
+        let ax1 = x1.min(arx1);
+        let ay1 = y1.min(ary1);
         if ax1 > ax0 + 16 && ay1 > ay0 + 16 && anchor_count < anchors.len() {
             anchors[anchor_count] = (ax0, ay0, ax1, ay1);
             anchor_count += 1;
         }
     };
 
-    if bw <= CORNER_MAX_DIM_W && bh <= CORNER_MAX_DIM_H {
-        push_anchor(rx0, ry0, rx1, ry1);
+    if abw <= CORNER_MAX_DIM_W && abh <= CORNER_MAX_DIM_H {
+        push_anchor(arx0, ary0, arx1, ary1);
     } else {
-        // Top-left titlebar/logo strip (320x128)
-        push_anchor(rx0, ry0, rx0 + 320, ry0 + 128);
-        // Top-right window controls strip (320x128)
-        push_anchor(rx1.saturating_sub(320), ry0, rx1, ry0 + 128);
-        // Left navigation sidebar strip (256x320), shifted below titlebar when tall enough
-        let side_y0 = if bh > 460 {
-            ry0 + (bh - 320) / 2
+        // Total source anchor area <= 286,720 px (< 640x480), deeper vertically for fast shakes.
+        // Top-left titlebar/logo box (288x224)
+        push_anchor(arx0, ary0, arx0 + 288, ary0 + 224);
+        // Top-right window controls box (288x224)
+        push_anchor(arx1.saturating_sub(288), ary0, arx1, ary0 + 224);
+        // Left navigation sidebar box (256x256), shifted below titlebar when tall enough
+        let side_y0 = if abh > 420 {
+            ary0 + (abh - 256) / 2
         } else {
-            ry0 + 16
+            ary0 + 16
         };
-        push_anchor(rx0, side_y0, rx0 + 256, side_y0 + 320);
-        // Center content anchor (384x360) for large vertical scroll flicks & interior text
-        let mid_x0 = rx0 + bw.saturating_sub(384) / 2;
-        let mid_y0 = ry0 + bh.saturating_sub(360) / 2;
-        push_anchor(mid_x0, mid_y0, mid_x0 + 384, mid_y0 + 360);
+        push_anchor(arx0, side_y0, arx0 + 256, side_y0 + 256);
+        // Center content anchor (320x288) for large vertical scroll flicks & interior text
+        let mid_x0 = arx0 + abw.saturating_sub(320) / 2;
+        let mid_y0 = ary0 + abh.saturating_sub(288) / 2;
+        push_anchor(mid_x0, mid_y0, mid_x0 + 320, mid_y0 + 288);
     }
     if anchor_count == 0 {
         return None;
     }
     let per_anchor_cap = (CORNER_MAX_INSERT / anchor_count).max(24);
+    let per_curr_cap = per_anchor_cap * 2;
+    let curr_corner_limit = CORNER_MAX_INSERT * 2;
 
     let epoch = scratch.next_corner_epoch();
     let mut inserted = 0usize;
@@ -1100,11 +1205,15 @@ pub fn detect_2d_rect_move(
     let mut curr_corners = 0usize;
 
     'curr_anchors: for &(ax0, ay0, ax1, ay1) in &anchors[..anchor_count] {
+        let cx0 = ax0.saturating_sub(CORNER_CURR_HALO_PX).max(rx0);
+        let cy0 = ay0.saturating_sub(CORNER_CURR_HALO_PX).max(ry0);
+        let cx1 = (ax1 + CORNER_CURR_HALO_PX).min(rx1);
+        let cy1 = (ay1 + CORNER_CURR_HALO_PX).min(ry1);
         let mut box_curr = 0usize;
-        'curr_scan: for y in ay0..ay1 {
+        'curr_scan: for y in cy0..cy1 {
             let p_row = y * prev.stride;
             let c_row = y * curr.stride;
-            for x in ax0..ax1 {
+            for x in cx0..cx1 {
                 let po = p_row + x * 4;
                 let co = c_row + x * 4;
                 if prev.data[po] == curr.data[co]
@@ -1119,11 +1228,12 @@ pub fn detect_2d_rect_move(
                 }
                 let h = patch_hash_5x5(curr.data, curr.stride, x, y);
                 let score = (u64::from(g) << 16) | (h & 0xFFFF);
-                if !is_local_max_corner(curr.data, curr.stride, x, y, score, ax0, ay0, ax1, ay1) {
+                if !is_local_max_corner(curr.data, curr.stride, x, y, score, cx0, cy0, cx1, cy1) {
                     continue;
                 }
                 curr_corners += 1;
                 box_curr += 1;
+                let mut strong_vote = false;
                 let mut slot_idx = ((h ^ (h >> 32)) as usize) & CORNER_TABLE_MASK;
                 for _ in 0..16 {
                     let slot = scratch.corner_table[slot_idx];
@@ -1139,6 +1249,9 @@ pub fn detect_2d_rect_move(
                                 .find(|v| v.0 == dx && v.1 == dy)
                             {
                                 entry.2 = entry.2.saturating_add(1);
+                                if entry.2 >= 16 {
+                                    strong_vote = true;
+                                }
                             } else if vote_len < votes.len() {
                                 votes[vote_len] = (dx, dy, 1);
                                 vote_len += 1;
@@ -1153,10 +1266,10 @@ pub fn detect_2d_rect_move(
                     }
                     slot_idx = (slot_idx + 1) & CORNER_TABLE_MASK;
                 }
-                if curr_corners >= CORNER_MAX_INSERT {
+                if strong_vote || curr_corners >= curr_corner_limit {
                     break 'curr_anchors;
                 }
-                if box_curr >= per_anchor_cap {
+                if box_curr >= per_curr_cap {
                     break 'curr_scan;
                 }
             }
