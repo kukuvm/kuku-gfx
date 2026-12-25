@@ -22,7 +22,7 @@ impl Default for TileDecoder {
 impl TileDecoder {
     pub fn new() -> Self {
         Self {
-            decomp_buf: vec![0u8; MAX_DECOMP_BUF_LEN.max(MAX_TILE_PIXELS)],
+            decomp_buf: vec![0u8; MAX_DECOMP_BUF_LEN.max(MAX_TILE_PIXELS * 4)],
         }
     }
 
@@ -245,22 +245,26 @@ impl TileDecoder {
                 Self::decode_qoi_direct(qoi_slice, width, height, dst, has_alpha)?;
             }
             TileMode::Raw => {
-                if compressed || src.len() < pos + count * channels {
-                    return Err(DecodeError::UnexpectedEof);
-                }
+                let raw_len = count * channels;
+                let stream = Self::extract_payload(
+                    &mut self.decomp_buf,
+                    &src[pos..],
+                    raw_len,
+                    compressed,
+                )?;
                 if channels == 4 {
                     let src_row_bytes = width * 4;
                     if dst_fmt == PixelFormat::Rgba8 {
                         for y in 0..height {
-                            let s_off = pos + y * src_row_bytes;
+                            let s_off = y * src_row_bytes;
                             let d_off = y * dst_stride;
                             dst.data[d_off..d_off + row_bytes]
-                                .copy_from_slice(&src[s_off..s_off + src_row_bytes]);
+                                .copy_from_slice(&stream[s_off..s_off + src_row_bytes]);
                         }
                     } else {
                         for y in 0..height {
-                            let s_off = pos + y * src_row_bytes;
-                            let s_row = &src[s_off..s_off + src_row_bytes];
+                            let s_off = y * src_row_bytes;
+                            let s_row = &stream[s_off..s_off + src_row_bytes];
                             let d_row = &mut dst.data[y * dst_stride..y * dst_stride + row_bytes];
                             #[cfg(feature = "simd")]
                             crate::simd::swizzle_rgba_row_into(s_row, d_row, dst_fmt);
@@ -271,8 +275,8 @@ impl TileDecoder {
                 } else {
                     let src_row_bytes = width * 3;
                     for y in 0..height {
-                        let s_off = pos + y * src_row_bytes;
-                        let s_row = &src[s_off..s_off + src_row_bytes];
+                        let s_off = y * src_row_bytes;
+                        let s_row = &stream[s_off..s_off + src_row_bytes];
                         let d_row = &mut dst.data[y * dst_stride..y * dst_stride + row_bytes];
                         for (dst_px, rgb) in d_row
                             .as_chunks_mut::<4>()

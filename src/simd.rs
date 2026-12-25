@@ -64,7 +64,9 @@ pub(crate) fn unpack_bilevel_row(src: &[u8], lut: &[u32; 2], dst: &mut [u8]) {
     }
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
-        if std::arch::is_x86_feature_detected!("ssse3") {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { unpack_bilevel_row_avx2(src, lut, dst) }
+        } else if std::arch::is_x86_feature_detected!("ssse3") {
             unsafe { unpack_bilevel_row_ssse3(src, lut, dst) }
         } else {
             crate::decoder::unpack_bilevel_row_scalar(src, lut, dst);
@@ -73,6 +75,15 @@ pub(crate) fn unpack_bilevel_row(src: &[u8], lut: &[u32; 2], dst: &mut [u8]) {
     #[cfg(all(
         target_arch = "x86_64",
         not(feature = "std"),
+        target_feature = "avx2"
+    ))]
+    {
+        unsafe { unpack_bilevel_row_avx2(src, lut, dst) }
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(feature = "std"),
+        not(target_feature = "avx2"),
         target_feature = "ssse3"
     ))]
     {
@@ -84,7 +95,7 @@ pub(crate) fn unpack_bilevel_row(src: &[u8], lut: &[u32; 2], dst: &mut [u8]) {
     }
     #[cfg(not(any(
         target_arch = "aarch64",
-        all(target_arch = "x86_64", any(target_feature = "ssse3", feature = "std")),
+        all(target_arch = "x86_64", any(target_feature = "ssse3", target_feature = "avx2", feature = "std")),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -101,7 +112,9 @@ pub(crate) fn unpack_palette4_row(src: &[u8], lut: &[u32; 4], dst: &mut [u8]) {
     }
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
-        if std::arch::is_x86_feature_detected!("ssse3") {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { unpack_palette4_row_avx2(src, lut, dst) }
+        } else if std::arch::is_x86_feature_detected!("ssse3") {
             unsafe { unpack_palette4_row_ssse3(src, lut, dst) }
         } else {
             crate::decoder::unpack_palette4_row_scalar(src, lut, dst);
@@ -110,6 +123,15 @@ pub(crate) fn unpack_palette4_row(src: &[u8], lut: &[u32; 4], dst: &mut [u8]) {
     #[cfg(all(
         target_arch = "x86_64",
         not(feature = "std"),
+        target_feature = "avx2"
+    ))]
+    {
+        unsafe { unpack_palette4_row_avx2(src, lut, dst) }
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(feature = "std"),
+        not(target_feature = "avx2"),
         target_feature = "ssse3"
     ))]
     {
@@ -121,7 +143,7 @@ pub(crate) fn unpack_palette4_row(src: &[u8], lut: &[u32; 4], dst: &mut [u8]) {
     }
     #[cfg(not(any(
         target_arch = "aarch64",
-        all(target_arch = "x86_64", any(target_feature = "ssse3", feature = "std")),
+        all(target_arch = "x86_64", any(target_feature = "ssse3", target_feature = "avx2", feature = "std")),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -138,7 +160,9 @@ pub(crate) fn unpack_palette16_row(src: &[u8], lut: &[u32; 16], dst: &mut [u8]) 
     }
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
-        if std::arch::is_x86_feature_detected!("ssse3") {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { unpack_palette16_row_avx2(src, lut, dst) }
+        } else if std::arch::is_x86_feature_detected!("ssse3") {
             unsafe { unpack_palette16_row_ssse3(src, lut, dst) }
         } else {
             crate::decoder::unpack_palette16_row_scalar(src, lut, dst);
@@ -147,6 +171,15 @@ pub(crate) fn unpack_palette16_row(src: &[u8], lut: &[u32; 16], dst: &mut [u8]) 
     #[cfg(all(
         target_arch = "x86_64",
         not(feature = "std"),
+        target_feature = "avx2"
+    ))]
+    {
+        unsafe { unpack_palette16_row_avx2(src, lut, dst) }
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(feature = "std"),
+        not(target_feature = "avx2"),
         target_feature = "ssse3"
     ))]
     {
@@ -158,7 +191,7 @@ pub(crate) fn unpack_palette16_row(src: &[u8], lut: &[u32; 16], dst: &mut [u8]) 
     }
     #[cfg(not(any(
         target_arch = "aarch64",
-        all(target_arch = "x86_64", any(target_feature = "ssse3", feature = "std")),
+        all(target_arch = "x86_64", any(target_feature = "ssse3", target_feature = "avx2", feature = "std")),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -175,7 +208,9 @@ pub(crate) fn swizzle_rgba_row_into(src: &[u8], dst: &mut [u8], dst_fmt: PixelFo
     }
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
-        if std::arch::is_x86_feature_detected!("ssse3") {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { swizzle_rgba_row_avx2(src, dst, dst_fmt) }
+        } else if std::arch::is_x86_feature_detected!("ssse3") {
             unsafe { swizzle_rgba_row_ssse3(src, dst, dst_fmt) }
         } else {
             crate::decoder::swizzle_rgba_row_scalar(src, dst, dst_fmt);
@@ -184,6 +219,15 @@ pub(crate) fn swizzle_rgba_row_into(src: &[u8], dst: &mut [u8], dst_fmt: PixelFo
     #[cfg(all(
         target_arch = "x86_64",
         not(feature = "std"),
+        target_feature = "avx2"
+    ))]
+    {
+        unsafe { swizzle_rgba_row_avx2(src, dst, dst_fmt) }
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(feature = "std"),
+        not(target_feature = "avx2"),
         target_feature = "ssse3"
     ))]
     {
@@ -195,7 +239,7 @@ pub(crate) fn swizzle_rgba_row_into(src: &[u8], dst: &mut [u8], dst_fmt: PixelFo
     }
     #[cfg(not(any(
         target_arch = "aarch64",
-        all(target_arch = "x86_64", any(target_feature = "ssse3", feature = "std")),
+        all(target_arch = "x86_64", any(target_feature = "ssse3", target_feature = "avx2", feature = "std")),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -735,6 +779,211 @@ unsafe fn normalize_and_probe_ssse3(tile: &TileView<'_>, dst: &mut [u32]) -> (bo
         _mm_movemask_epi8(cmp) != 0xFFFF || alpha_scalar != 0xFF
     };
     (has_alpha, false, first_px)
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
+#[target_feature(enable = "avx2")]
+unsafe fn emit_32_lut_avx2(
+    idx: core::arch::x86_64::__m256i,
+    t0: core::arch::x86_64::__m256i,
+    t1: core::arch::x86_64::__m256i,
+    t2: core::arch::x86_64::__m256i,
+    t3: core::arch::x86_64::__m256i,
+    out_ptr: *mut u8,
+) {
+    use core::arch::x86_64::{
+        __m256i, _mm256_permute2x128_si256, _mm256_shuffle_epi8, _mm256_storeu_si256,
+        _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
+    };
+    let c0 = _mm256_shuffle_epi8(t0, idx);
+    let c1 = _mm256_shuffle_epi8(t1, idx);
+    let c2 = _mm256_shuffle_epi8(t2, idx);
+    let c3 = _mm256_shuffle_epi8(t3, idx);
+
+    let c01_lo = _mm256_unpacklo_epi8(c0, c1);
+    let c01_hi = _mm256_unpackhi_epi8(c0, c1);
+    let c23_lo = _mm256_unpacklo_epi8(c2, c3);
+    let c23_hi = _mm256_unpackhi_epi8(c2, c3);
+
+    let p0 = _mm256_unpacklo_epi16(c01_lo, c23_lo);
+    let p1 = _mm256_unpackhi_epi16(c01_lo, c23_lo);
+    let p2 = _mm256_unpacklo_epi16(c01_hi, c23_hi);
+    let p3 = _mm256_unpackhi_epi16(c01_hi, c23_hi);
+
+    unsafe {
+        _mm256_storeu_si256(
+            out_ptr.cast::<__m256i>(),
+            _mm256_permute2x128_si256::<0x20>(p0, p1),
+        );
+        _mm256_storeu_si256(
+            out_ptr.add(32).cast::<__m256i>(),
+            _mm256_permute2x128_si256::<0x20>(p2, p3),
+        );
+        _mm256_storeu_si256(
+            out_ptr.add(64).cast::<__m256i>(),
+            _mm256_permute2x128_si256::<0x31>(p0, p1),
+        );
+        _mm256_storeu_si256(
+            out_ptr.add(96).cast::<__m256i>(),
+            _mm256_permute2x128_si256::<0x31>(p2, p3),
+        );
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_bilevel_row_avx2(src: &[u8], lut: &[u32; 2], dst: &mut [u8]) {
+    use core::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256,
+        _mm256_cmpeq_epi8, _mm256_set1_epi8, _mm256_setr_epi8,
+    };
+    let mut l0 = [0u8; 16];
+    let mut l1 = [0u8; 16];
+    let mut l2 = [0u8; 16];
+    let mut l3 = [0u8; 16];
+    let b0 = lut[0].to_le_bytes();
+    let b1 = lut[1].to_le_bytes();
+    l0[0] = b0[0]; l0[1] = b1[0];
+    l1[0] = b0[1]; l1[1] = b1[1];
+    l2[0] = b0[2]; l2[1] = b1[2];
+    l3[0] = b0[3]; l3[1] = b1[3];
+    let t0 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l0.as_ptr().cast::<__m128i>()) });
+    let t1 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l1.as_ptr().cast::<__m128i>()) });
+    let t2 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l2.as_ptr().cast::<__m128i>()) });
+    let t3 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l3.as_ptr().cast::<__m128i>()) });
+    let bit_mask = _mm256_setr_epi8(
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+    );
+    let one = _mm256_set1_epi8(1);
+
+    let quads = src.len() >> 2;
+    let mut i = 0usize;
+    while i < quads {
+        let base = i * 4;
+        let s0 = src[base] as i8;
+        let s1 = src[base + 1] as i8;
+        let s2 = src[base + 2] as i8;
+        let s3 = src[base + 3] as i8;
+        let rep = _mm256_setr_epi8(
+            s0, s0, s0, s0, s0, s0, s0, s0, s1, s1, s1, s1, s1, s1, s1, s1,
+            s2, s2, s2, s2, s2, s2, s2, s2, s3, s3, s3, s3, s3, s3, s3, s3,
+        );
+        let idx = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(rep, bit_mask), bit_mask), one);
+        unsafe { emit_32_lut_avx2(idx, t0, t1, t2, t3, dst.as_mut_ptr().add(i * 128)) };
+        i += 1;
+    }
+    if quads * 4 < src.len() {
+        unsafe { unpack_bilevel_row_ssse3(&src[quads * 4..], lut, &mut dst[quads * 128..]) };
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_palette4_row_avx2(src: &[u8], lut: &[u32; 4], dst: &mut [u8]) {
+    use core::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256,
+        _mm256_set1_epi8, _mm256_setr_epi8, _mm256_srli_epi16, _mm256_unpacklo_epi8,
+        _mm256_unpacklo_epi16,
+    };
+    let (l0, l1, l2, l3) = build_channel_luts4(lut);
+    let t0 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l0.as_ptr().cast::<__m128i>()) });
+    let t1 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l1.as_ptr().cast::<__m128i>()) });
+    let t2 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l2.as_ptr().cast::<__m128i>()) });
+    let t3 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l3.as_ptr().cast::<__m128i>()) });
+    let mask3 = _mm256_set1_epi8(0x03);
+
+    let octs = src.len() >> 3;
+    let mut i = 0usize;
+    while i < octs {
+        let b = i * 8;
+        let v = _mm256_setr_epi8(
+            src[b] as i8, src[b + 1] as i8, src[b + 2] as i8, src[b + 3] as i8,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            src[b + 4] as i8, src[b + 5] as i8, src[b + 6] as i8, src[b + 7] as i8,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        );
+        let p0 = _mm256_and_si256(v, mask3);
+        let p1 = _mm256_and_si256(_mm256_srli_epi16(v, 2), mask3);
+        let p2 = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask3);
+        let p3 = _mm256_and_si256(_mm256_srli_epi16(v, 6), mask3);
+        let idx = _mm256_unpacklo_epi16(
+            _mm256_unpacklo_epi8(p0, p1),
+            _mm256_unpacklo_epi8(p2, p3),
+        );
+        unsafe { emit_32_lut_avx2(idx, t0, t1, t2, t3, dst.as_mut_ptr().add(i * 128)) };
+        i += 1;
+    }
+    if octs * 8 < src.len() {
+        unsafe { unpack_palette4_row_ssse3(&src[octs * 8..], lut, &mut dst[octs * 128..]) };
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_palette16_row_avx2(src: &[u8], lut: &[u32; 16], dst: &mut [u8]) {
+    use core::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256,
+        _mm256_castsi128_si256, _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_srli_epi16,
+        _mm256_unpacklo_epi8,
+    };
+    let (l0, l1, l2, l3) = build_channel_luts16(lut);
+    let t0 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l0.as_ptr().cast::<__m128i>()) });
+    let t1 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l1.as_ptr().cast::<__m128i>()) });
+    let t2 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l2.as_ptr().cast::<__m128i>()) });
+    let t3 = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(l3.as_ptr().cast::<__m128i>()) });
+    let mask_f = _mm256_set1_epi8(0x0F);
+
+    let chunks16 = src.len() >> 4;
+    let mut i = 0usize;
+    while i < chunks16 {
+        let v128 = unsafe { _mm_loadu_si128(src.as_ptr().add(i * 16).cast::<__m128i>()) };
+        let v = _mm256_permute4x64_epi64::<0x50>(_mm256_castsi128_si256(v128));
+        let lo = _mm256_and_si256(v, mask_f);
+        let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_f);
+        let idx = _mm256_unpacklo_epi8(lo, hi);
+        unsafe { emit_32_lut_avx2(idx, t0, t1, t2, t3, dst.as_mut_ptr().add(i * 128)) };
+        i += 1;
+    }
+    if chunks16 * 16 < src.len() {
+        unsafe { unpack_palette16_row_ssse3(&src[chunks16 * 16..], lut, &mut dst[chunks16 * 128..]) };
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
+#[target_feature(enable = "avx2")]
+unsafe fn swizzle_rgba_row_avx2(src: &[u8], dst: &mut [u8], dst_fmt: PixelFormat) {
+    use core::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32, _mm256_setr_epi8,
+        _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+    if dst_fmt == PixelFormat::Rgba8 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let swap_rb = matches!(dst_fmt, PixelFormat::Bgra8 | PixelFormat::Bgrx8);
+    let force_opaque = matches!(dst_fmt, PixelFormat::Rgbx8 | PixelFormat::Bgrx8);
+    let tbl = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+    );
+    let alpha_or = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    let simd_bytes = src.len() & !31;
+    let mut off = 0usize;
+    while off < simd_bytes {
+        let mut v = unsafe { _mm256_loadu_si256(src.as_ptr().add(off).cast::<__m256i>()) };
+        if swap_rb {
+            v = _mm256_shuffle_epi8(v, tbl);
+        }
+        if force_opaque {
+            v = _mm256_or_si256(v, alpha_or);
+        }
+        unsafe { _mm256_storeu_si256(dst.as_mut_ptr().add(off).cast::<__m256i>(), v) };
+        off += 32;
+    }
+    if off < src.len() {
+        unsafe { swizzle_rgba_row_ssse3(&src[off..], &mut dst[off..], dst_fmt) };
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_feature = "ssse3", target_feature = "avx2", feature = "std")))]

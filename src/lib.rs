@@ -173,6 +173,36 @@ pub fn lz4_decompress_block_into(input: &[u8], output: &mut [u8]) -> Result<usiz
     lz4_flex::block::decompress_into(input, output).map_err(|_| DecodeError::Lz4DecompressFailed)
 }
 
+/// Compresses `src` using safe pure-Rust LZ4 with a prepended 4-byte little-endian uncompressed size.
+#[inline]
+pub fn compress_lz4_prepend_size(src: &[u8]) -> alloc::vec::Vec<u8> {
+    lz4_flex::block::compress_prepend_size(src)
+}
+
+/// Decompresses a size-prepended LZ4 block, rejecting payloads claiming more than `max_uncompressed` bytes.
+pub fn decompress_lz4_size_prepended(
+    src: &[u8],
+    max_uncompressed: usize,
+) -> Result<alloc::vec::Vec<u8>, DecodeError> {
+    if src.len() < 4 {
+        return Err(DecodeError::UnexpectedEof);
+    }
+    let claimed = u32::from_le_bytes([src[0], src[1], src[2], src[3]]) as usize;
+    if claimed > max_uncompressed {
+        return Err(DecodeError::PayloadTooLarge);
+    }
+    if claimed == 0 {
+        return Ok(alloc::vec::Vec::new());
+    }
+    let mut out = alloc::vec![0u8; claimed];
+    let written = lz4_flex::block::decompress_into(&src[4..], &mut out)
+        .map_err(|_| DecodeError::Lz4DecompressFailed)?;
+    if written != claimed {
+        return Err(DecodeError::Lz4DecompressFailed);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1803,5 +1833,169 @@ mod tests {
         assert_eq!(mv.src_y, 104);
         assert_eq!(mv.dst_y, 56);
         assert_eq!(mv.height, 568);
+    }
+
+    #[test]
+    fn test_frequency_sorted_palette_puts_background_at_index_zero() {
+        let mut src = vec![0u8; 64 * 64 * 4];
+        let rare = [255u8, 0, 0, 255];
+        let mid = [0u8, 255, 0, 255];
+        let bg = [18u8, 24, 36, 255];
+        // First pixels are rare/mid so discovery order != frequency order.
+        src[0..4].copy_from_slice(&rare);
+        for i in 1..200 {
+            src[i * 4..i * 4 + 4].copy_from_slice(&mid);
+        }
+        for i in 200..(64 * 64) {
+            src[i * 4..i * 4 + 4].copy_from_slice(&bg);
+        }
+
+        let mut enc = TileEncoder::new();
+        let mut out = Vec::new();
+        enc.encode(
+            &TileView {
+                data: &src,
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: PixelFormat::Rgba8,
+            },
+            &mut out,
+        )
+        .unwrap();
+
+        // Header (1B) + palette_len-1 (1B) + RGB triplet #0 must be the most frequent `bg` color!
+        assert_eq!((out[0] >> 3) & 0b111, TileMode::Palette4 as u8);
+        assert_eq!(out[1], 2); // 3 colors
+        assert_eq!(&out[2..5], &[18, 24, 36]);
+        assert_eq!(&out[5..8], &[0, 255, 0]);
+        assert_eq!(&out[8..11], &[255, 0, 0]);
+
+        let mut dst = vec![0u8; 64 * 64 * 4];
+        let mut dec = TileDecoder::new();
+        let info = dec
+            .decode(
+                &out,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: 64 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap();
+        assert_eq!(info.mode, TileMode::Palette4);
+        assert_eq!(dst, src);
+    }
+
+    #[test]
+    fn test_raw_lz4_opt_in_roundtrip_and_size_prepended_helpers() {
+        // Construct >256-color tile where QOI expands relative to LZ4 on raw RGB bytes.
+        let (w, h) = (64usize, 64usize);
+        let mut src = vec![0u8; w * h * 4];
+        let mut row_pattern = vec![0u8; w * 4];
+        let mut state = 0xCAFE_BABE_1234_5678u64;
+        for px in row_pattern.as_chunks_mut::<4>().0 {
+            let v = xorshift64(&mut state);
+            *px = [
+                (v & 0xFF) as u8,
+                ((v >> 8) & 0xFF) as u8,
+                ((v >> 16) & 0xFF) as u8,
+                0xFF,
+            ];
+        }
+        // Repeat a 5-row >256-color noisy pattern so >256 unique colors defeat Palette256,
+        // QOI emits expensive literals/hashes, and RawLz4 shrinks dramatically.
+        for y in 0..h {
+            let off = y * w * 4;
+            let row_shift = ((y % 5) * 37) % w;
+            for x in 0..w {
+                let s = ((x + row_shift) % w) * 4;
+                let mut r = row_pattern[s];
+                let g = row_pattern[s + 1];
+                let b = row_pattern[s + 2];
+                // Ensure > 256 unique colors across the 5-row band.
+                r = r.wrapping_add(((y % 5) * 19) as u8);
+                src[off + x * 4..off + x * 4 + 4].copy_from_slice(&[r, g, b, 0xFF]);
+            }
+        }
+        let view = TileView {
+            data: &src,
+            width: w,
+            height: h,
+            stride: w * 4,
+            format: PixelFormat::Rgba8,
+        };
+
+        let mut enc_v1 = TileEncoder::new();
+        let mut out_v1 = Vec::new();
+        enc_v1.encode(&view, &mut out_v1).unwrap();
+        let v1_mode = TileMode::from_u8((out_v1[0] >> 3) & 0b111).unwrap();
+        if v1_mode == TileMode::Raw {
+            assert_eq!(out_v1[0] & FLAG_COMPRESSED, 0, "default allow_raw_lz4=false must not emit RawLz4");
+        }
+
+        let mut enc_lz4 = TileEncoder::new();
+        enc_lz4.set_allow_raw_lz4(true);
+        let mut out_lz4 = Vec::new();
+        enc_lz4.encode(&view, &mut out_lz4).unwrap();
+        assert!(out_lz4.len() <= out_v1.len());
+
+        let mut dst = vec![0u8; w * h * 4];
+        let mut dec = TileDecoder::new();
+        let info = dec
+            .decode(
+                &out_lz4,
+                &mut TileMut {
+                    data: &mut dst,
+                    stride: w * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap();
+        assert_eq!(dst, src);
+        let _ = info;
+
+        // Directly verify Raw + FLAG_COMPRESSED decodes for max 128x128 RGBA tile (65536B).
+        let mut big = vec![0u8; MAX_TILE_PIXELS * 4];
+        for (i, px) in big.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [(i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, 42, 128];
+        }
+        let mut comp_big = vec![0u8; lz4_max_compressed_size(big.len())];
+        let comp_len = lz4_compress_block_into(&big, &mut comp_big).unwrap();
+        let mut wire_big = Vec::with_capacity(3 + comp_len);
+        wire_big.push(((TileMode::Raw as u8) << 3) | FLAG_HAS_ALPHA | FLAG_COMPRESSED);
+        wire_big.push(127);
+        wire_big.push(127);
+        wire_big.extend_from_slice(&comp_big[..comp_len]);
+        let mut big_dst = vec![0u8; MAX_TILE_PIXELS * 4];
+        let big_info = dec
+            .decode(
+                &wire_big,
+                &mut TileMut {
+                    data: &mut big_dst,
+                    stride: 128 * 4,
+                    format: PixelFormat::Rgba8,
+                },
+            )
+            .unwrap();
+        assert_eq!(big_info.mode, TileMode::Raw);
+        assert!(big_info.compressed);
+        assert_eq!(big_dst, big);
+
+        // Shared size-prepended LZ4 helpers round-trip and max_uncompressed guard.
+        let sample = b"kuku-gfx shared lz4 helper payload!".repeat(32);
+        let packed = compress_lz4_prepend_size(&sample);
+        assert_eq!(
+            decompress_lz4_size_prepended(&packed, sample.len()).unwrap(),
+            sample
+        );
+        assert_eq!(
+            decompress_lz4_size_prepended(&packed, sample.len() - 1).unwrap_err(),
+            DecodeError::PayloadTooLarge
+        );
+        assert_eq!(
+            decompress_lz4_size_prepended(&[0, 1], 1024).unwrap_err(),
+            DecodeError::UnexpectedEof
+        );
     }
 }

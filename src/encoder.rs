@@ -21,8 +21,10 @@ pub struct TileEncoder {
     work_buf: Vec<u8>,
     lz4_buf: Vec<u8>,
     palette: [u32; 256],
+    pal_counts: [u16; 256],
     table: [HashSlot; 512],
     epoch: u32,
+    allow_raw_lz4: bool,
 }
 
 impl Default for TileEncoder {
@@ -41,13 +43,21 @@ impl TileEncoder {
             work_buf: vec![0u8; max_qoi],
             lz4_buf: vec![0u8; max_lz4],
             palette: [0u32; 256],
+            pal_counts: [0u16; 256],
             table: [HashSlot {
                 color: 0,
                 epoch: 0,
                 index: 0,
             }; 512],
             epoch: 0,
+            allow_raw_lz4: false,
         }
+    }
+
+    /// Enables opt-in LZ4 compression on `TileMode::Raw` tiles when QOI expands the pixel stream.
+    /// Defaults to `false` for strict V1 wire compatibility.
+    pub fn set_allow_raw_lz4(&mut self, allow: bool) {
+        self.allow_raw_lz4 = allow;
     }
 
     /// Zeroizes all internal pixel scratch buffers (used when privacy blackout activates).
@@ -131,6 +141,7 @@ impl TileEncoder {
         for (i, &px) in self.norm_pixels[..count].iter().enumerate() {
             if px == prev_px {
                 self.indices[i] = prev_idx;
+                self.pal_counts[prev_idx as usize] += 1;
                 continue;
             }
             let mut pos = (px.wrapping_mul(0x9E37_79B9) >> 23) as usize;
@@ -140,6 +151,7 @@ impl TileEncoder {
                 if slot.epoch == epoch {
                     if slot.color == px {
                         self.indices[i] = slot.index;
+                        self.pal_counts[slot.index as usize] += 1;
                         prev_px = px;
                         prev_idx = slot.index;
                         break;
@@ -151,6 +163,7 @@ impl TileEncoder {
                     }
                     let idx = palette_len as u8;
                     self.palette[palette_len] = px;
+                    self.pal_counts[palette_len] = 1;
                     self.table[pos] = HashSlot {
                         color: px,
                         epoch,
@@ -161,6 +174,34 @@ impl TileEncoder {
                     prev_idx = idx;
                     palette_len += 1;
                     break;
+                }
+            }
+        }
+        if palette_len >= 2 {
+            let mut order = [0u8; 256];
+            for (i, slot) in order.iter_mut().take(palette_len).enumerate() {
+                *slot = i as u8;
+            }
+            let counts = &self.pal_counts;
+            order[..palette_len].sort_unstable_by(|&a, &b| {
+                counts[b as usize]
+                    .cmp(&counts[a as usize])
+                    .then_with(|| a.cmp(&b))
+            });
+            let already_sorted = order[..palette_len]
+                .iter()
+                .enumerate()
+                .all(|(new_idx, &old_idx)| new_idx == old_idx as usize);
+            if !already_sorted {
+                let mut new_palette = [0u32; 256];
+                let mut remap = [0u8; 256];
+                for (new_idx, &old_idx) in order[..palette_len].iter().enumerate() {
+                    new_palette[new_idx] = self.palette[old_idx as usize];
+                    remap[old_idx as usize] = new_idx as u8;
+                }
+                self.palette[..palette_len].copy_from_slice(&new_palette[..palette_len]);
+                for idx in &mut self.indices[..count] {
+                    *idx = remap[*idx as usize];
                 }
             }
         }
@@ -301,11 +342,7 @@ impl TileEncoder {
         };
 
         if best_qoi_wire_len >= raw_byte_len {
-            out.reserve(3 + raw_byte_len);
-            Self::push_header(out, TileMode::Raw, has_alpha, false, w, h);
-            let start = out.len();
-            out.resize(start + raw_byte_len, 0);
-            let dst = &mut out[start..start + raw_byte_len];
+            let dst = &mut self.work_buf[..raw_byte_len];
             if channels == 4 {
                 for (chunk, &px) in dst
                     .as_chunks_mut::<4>()
@@ -326,6 +363,20 @@ impl TileEncoder {
                     *chunk = [r, g, b];
                 }
             }
+            if self.allow_raw_lz4
+                && raw_byte_len >= 24
+                && let Ok(raw_comp_len) =
+                    compress_into(&self.work_buf[..raw_byte_len], &mut self.lz4_buf)
+                && raw_comp_len + MIN_LZ4_SAVINGS <= raw_byte_len
+            {
+                out.reserve(3 + raw_comp_len);
+                Self::push_header(out, TileMode::Raw, has_alpha, true, w, h);
+                out.extend_from_slice(&self.lz4_buf[..raw_comp_len]);
+                return;
+            }
+            out.reserve(3 + raw_byte_len);
+            Self::push_header(out, TileMode::Raw, has_alpha, false, w, h);
+            out.extend_from_slice(&self.work_buf[..raw_byte_len]);
             return;
         }
 
